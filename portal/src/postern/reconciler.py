@@ -42,7 +42,9 @@ SS_MEMORY_BYTES = 536870912
 # pids count threads and scale with CPU count, hence 1024.
 SS_PIDS_LIMIT = 1024
 # The second tmpfs is galoshes' extraction directory: writable and executable while the root filesystem is read-only.
-SS_TMPFS = {"/tmp": "", "/home/nonroot/.cache": "exec"}
+# Its mode is explicit because the image has no such directory: without one, Docker mounts it 1777 on a container's
+# first start but root-owned 0755 on every later start, where nonroot cannot write.
+SS_TMPFS = {"/tmp": "", "/home/nonroot/.cache": "exec,mode=1777"}
 
 # Set by request_reconcile_shutdown() (called from app.py BEFORE cancelling the
 # reconciliation loop's task) to ask an in-flight pass to stop between container

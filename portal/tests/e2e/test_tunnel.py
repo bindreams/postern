@@ -115,6 +115,27 @@ def _launch_sslocal(ssclient_config_path: str) -> None:
     raise AssertionError(f"sslocal SOCKS port never opened. pgrep: {logs.stdout!r}")
 
 
+def _curl_through_tunnel() -> subprocess.CompletedProcess:
+    """Fetch go-httpbin from ssclient through the running sslocal."""
+    return subprocess.run(
+        compose(
+            "exec",
+            "-T",
+            "ssclient",
+            "curl",
+            "--silent",
+            "--show-error",
+            "--socks5-hostname",
+            "localhost:1080",
+            "--max-time",
+            "10",
+            "http://go-httpbin:8080/get",
+        ),
+        capture_output=True,
+        text=True,
+    )
+
+
 # Tunnel happy path ====================================================================================================
 @pytest.mark.parametrize("plugin", ["v2ray-plugin", "galoshes"])
 def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_user, fresh_connection, plugin):
@@ -162,23 +183,7 @@ def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_u
     # The actual byte-round-trip assertion: ssclient curls go-httpbin THROUGH the
     # ss-* container that nginx routes to. ssclient cannot reach go-httpbin
     # directly (different docker networks); the only path is the tunnel.
-    result = subprocess.run(
-        compose(
-            "exec",
-            "-T",
-            "ssclient",
-            "curl",
-            "--silent",
-            "--show-error",
-            "--socks5-hostname",
-            "localhost:1080",
-            "--max-time",
-            "10",
-            "http://go-httpbin:8080/get",
-        ),
-        capture_output=True,
-        text=True,
-    )
+    result = _curl_through_tunnel()
     assert result.returncode == 0, f"tunnel curl failed: stderr={result.stderr!r}"
     body = json.loads(result.stdout)
     assert "url" in body and "go-httpbin" in body["url"]
@@ -211,6 +216,36 @@ def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_u
         f"stderr={direct.stderr!r}). Expected rc=6 (DNS resolution failure). "
         "The tunnel test above proves nothing if direct access succeeds."
     )
+
+
+# Tunnel after a restart ===============================================================================================
+@pytest.mark.parametrize("plugin", ["v2ray-plugin", "galoshes"])
+def test_tunnel_routes_traffic_after_its_container_restarts(
+    portal_client, mailpit_client, fresh_user, fresh_connection, plugin
+):
+    """A connection keeps working after Docker stops and starts the same container, as a host reboot does."""
+    email = f"restart-{plugin}@postern.test"
+    fresh_user(f"Restart User {plugin}", email)
+    conn_id, path_token = fresh_connection(email, f"restart-{plugin}", plugin=plugin)
+    name = f"ss-{path_token}"
+
+    _login_complete(portal_client, mailpit_client, email)
+    config_path_in_container = "/tmp/client-restart.json"
+    subprocess.run(
+        compose("exec", "-T", "ssclient", "sh", "-c", f"cat > {config_path_in_container}"),
+        input=portal_client.get(f"/connection/{conn_id}/config").text,
+        text=True,
+        check=True,
+    )
+    _launch_sslocal(config_path_in_container)
+
+    subprocess.run(["docker", "restart", name], check=True, capture_output=True)
+
+    # Ends on the first byte through the tunnel, or on the container dying again.
+    while (result := _curl_through_tunnel()).returncode != 0:
+        state = docker_inspect(name, "{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}")
+        assert state == "running exit=0 restarts=0", f"{name} died after a restart: {state}; curl: {result.stderr!r}"
+    assert "go-httpbin" in json.loads(result.stdout)["url"]
 
 
 # UDP through galoshes =================================================================================================

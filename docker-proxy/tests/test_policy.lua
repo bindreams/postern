@@ -666,9 +666,11 @@ for key, variants in pairs({
   RestartPolicy = {'{"Name": "always"}', '{"Name": "unless-stopped", "MaximumRetryCount": 3}', "{}", "null", '"unless-stopped"'},
   LogConfig = {'{"Type": "json-file", "Config": {}}', '{"Type": "none", "Config": {"a": "b"}}', '{"Type": "none"}', "{}", "null"},
   Tmpfs = {
-    '{"/tmp": ""}', '{"/tmp": "", "/home/nonroot/.cache": "exec", "/x": ""}', '{"/tmp": "exec", "/home/nonroot/.cache": "exec"}',
-    '{"/tmp": "", "/home/nonroot/.cache": "rw"}', '{"/home/nonroot/.cache": "exec"}', "{}", "null",
-    '{"/tmp": "", "/home/nonroot/.cache": "exec,suid"}', '{"/tmp": "", "/": "exec"}',
+    '{"/tmp": ""}', '{"/tmp": "", "/home/nonroot/.cache": "exec,mode=1777", "/x": ""}',
+    '{"/tmp": "exec", "/home/nonroot/.cache": "exec,mode=1777"}',
+    '{"/tmp": "", "/home/nonroot/.cache": "mode=1777"}', '{"/home/nonroot/.cache": "exec,mode=1777"}', "{}", "null",
+    '{"/tmp": "", "/home/nonroot/.cache": "exec"}', '{"/tmp": "", "/home/nonroot/.cache": "exec,mode=1777,suid"}',
+    '{"/tmp": "", "/": "exec,mode=1777"}',
   },
 }) do
   for _, to in ipairs(variants) do

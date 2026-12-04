@@ -18,7 +18,7 @@ local M = {}
 -- repeats these three; tests/test_compose_docker_proxy.py pins the copies equal.
 M.SS_MEMORY_BYTES = 536870912
 M.SS_PIDS_LIMIT = 1024
-M.SS_TMPFS = {["/tmp"] = "", ["/home/nonroot/.cache"] = "exec"}
+M.SS_TMPFS = {["/tmp"] = "", ["/home/nonroot/.cache"] = "exec,mode=1777"}
 
 M.MAX_BODY = 8192
 local MAX_REPLY = 1048576

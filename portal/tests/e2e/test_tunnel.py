@@ -115,6 +115,45 @@ def _launch_sslocal(ssclient_config_path: str) -> None:
     raise AssertionError(f"sslocal SOCKS port never opened. pgrep: {logs.stdout!r}")
 
 
+def _curl_through_tunnel() -> subprocess.CompletedProcess:
+    """Fetch go-httpbin from ssclient through the running sslocal."""
+    return subprocess.run(
+        compose(
+            "exec",
+            "-T",
+            "ssclient",
+            "curl",
+            "--silent",
+            "--show-error",
+            "--socks5-hostname",
+            "localhost:1080",
+            "--max-time",
+            "10",
+            "http://go-httpbin:8080/get",
+        ),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _wait_for_tunnel(name: str) -> None:
+    """Retry until go-httpbin answers through the tunnel. Fails once the server container or sslocal has died.
+
+    Uncapped: a tunnel that stays wedged with both alive ends at the test's timeout, whose report carries each failed
+    curl's stderr, printed here."""
+    while (result := _curl_through_tunnel()).returncode != 0:
+        print(f"tunnel curl failed: {result.stderr!r}")
+        state = docker_inspect(name, "{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}")
+        assert state == "running exit=0 restarts=0", f"{name} died: {state}; curl: {result.stderr!r}"
+        sslocal = subprocess.run(
+            compose("exec", "-T", "ssclient", "pgrep", "-x", "sslocal"), capture_output=True, text=True
+        )
+        # pgrep exits 1 silently when nothing matches; a failing `compose exec` says why on stderr.
+        assert sslocal.returncode != 1 or sslocal.stderr, f"sslocal is gone; curl: {result.stderr!r}"
+        assert sslocal.returncode == 0, f"pgrep in ssclient exited {sslocal.returncode}: {sslocal.stderr!r}"
+    assert "go-httpbin" in json.loads(result.stdout)["url"], f"not go-httpbin's answer: {result.stdout!r}"
+
+
 # Tunnel happy path ====================================================================================================
 @pytest.mark.parametrize("plugin", ["v2ray-plugin", "galoshes"])
 def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_user, fresh_connection, plugin):
@@ -162,23 +201,7 @@ def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_u
     # The actual byte-round-trip assertion: ssclient curls go-httpbin THROUGH the
     # ss-* container that nginx routes to. ssclient cannot reach go-httpbin
     # directly (different docker networks); the only path is the tunnel.
-    result = subprocess.run(
-        compose(
-            "exec",
-            "-T",
-            "ssclient",
-            "curl",
-            "--silent",
-            "--show-error",
-            "--socks5-hostname",
-            "localhost:1080",
-            "--max-time",
-            "10",
-            "http://go-httpbin:8080/get",
-        ),
-        capture_output=True,
-        text=True,
-    )
+    result = _curl_through_tunnel()
     assert result.returncode == 0, f"tunnel curl failed: stderr={result.stderr!r}"
     body = json.loads(result.stdout)
     assert "url" in body and "go-httpbin" in body["url"]
@@ -211,6 +234,36 @@ def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_u
         f"stderr={direct.stderr!r}). Expected rc=6 (DNS resolution failure). "
         "The tunnel test above proves nothing if direct access succeeds."
     )
+
+
+# Tunnel after a restart ===============================================================================================
+# A case that also starts the stack took up to 23 s, near the default 30; each curl that times out adds 10 s.
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("plugin", ["v2ray-plugin", "galoshes"])
+def test_tunnel_routes_traffic_after_its_container_restarts(
+    portal_client, mailpit_client, fresh_user, fresh_connection, plugin
+):
+    """A connection keeps working after Docker stops and starts the same container, as a host reboot does."""
+    email = f"restart-{plugin}@postern.test"
+    fresh_user(f"Restart User {plugin}", email)
+    conn_id, path_token = fresh_connection(email, f"restart-{plugin}", plugin=plugin)
+    name = f"ss-{path_token}"
+
+    _login_complete(portal_client, mailpit_client, email)
+    config = portal_client.get(f"/connection/{conn_id}/config")
+    assert config.status_code == 200
+    config_path_in_container = "/tmp/client-restart.json"
+    subprocess.run(
+        compose("exec", "-T", "ssclient", "sh", "-c", f"cat > {config_path_in_container}"),
+        input=config.text,
+        text=True,
+        check=True,
+    )
+    _launch_sslocal(config_path_in_container)
+    _wait_for_tunnel(name)
+
+    subprocess.run(["docker", "restart", name], check=True, capture_output=True)
+    _wait_for_tunnel(name)
 
 
 # UDP through galoshes =================================================================================================

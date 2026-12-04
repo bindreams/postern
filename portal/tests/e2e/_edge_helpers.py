@@ -28,6 +28,10 @@ EDGE_NGINX_CONTAINER = "postern-e2e-edge-nginx"
 # Named volume that nginx reads RO; helper containers write RW to seed it.
 EDGE_VOLUME_NAME = "postern-e2e-edge-edge"
 
+# Where nginx.conf.tmpl's `pid` and pidfile.sh's PIDFILE put the pidfile; only for `docker cp` from a stopped container,
+# where pidfile.sh cannot run. Live reads go through pidfile.sh itself.
+NGINX_PIDFILE = "/run/nginx/nginx.pid"
+
 # Sanity-check: a naming collision would make two e2e projects fight over the
 # same Docker resources (networks, volumes).
 assert PROJECT_EDGE != _helpers.PROJECT, "PROJECT_EDGE must differ from _helpers.PROJECT"
@@ -107,15 +111,15 @@ def seed_edge_ranges(*, ranges_conf: str = "set_real_ip_from 0.0.0.0/0;\n") -> N
 
 
 # Ungraceful-restart helpers ===========================================================================================
-def _container_state() -> tuple[str, int]:
-    """(status, last exit code) for the edge nginx container."""
-    result = run(["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", EDGE_NGINX_CONTAINER])
+def _container_state(container: str) -> tuple[str, int]:
+    """(status, last exit code) for ``container``."""
+    result = run(["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", container])
     status, _, exit_code = result.stdout.strip().partition(" ")
     return status, int(exit_code)
 
 
 def _read_stale_pidfile() -> str:
-    """Read /run/nginx.pid out of the STOPPED container's writable layer.
+    """Read the pidfile out of the STOPPED container's writable layer.
 
     ``docker cp`` rather than ``docker exec``: the container is not running, and
     the point is to observe the file the dead process left behind.  Returns ""
@@ -124,7 +128,7 @@ def _read_stale_pidfile() -> str:
     with tempfile.TemporaryDirectory() as tmpdir:
         dest = Path(tmpdir) / "nginx.pid"
         result = subprocess.run(
-            ["docker", "cp", f"{EDGE_NGINX_CONTAINER}:/run/nginx.pid",
+            ["docker", "cp", f"{EDGE_NGINX_CONTAINER}:{NGINX_PIDFILE}",
              str(dest)],
             capture_output=True,
             text=True,
@@ -139,16 +143,16 @@ def hard_restart_nginx() -> tuple[str, str]:
 
     This is the host-reboot path, and it is NOT what ``seed_edge_ranges`` does.
     ``docker restart`` is graceful: nginx catches SIGTERM and unlinks its own
-    pidfile, so the container comes back with clean ``/run`` state.  That is why
+    pidfile, so the container comes back with clean ``/run/nginx/`` state.  That is why
     every restart this suite already performs stays green regardless of issue
     #245 -- and why the bug survived in production for twelve weeks.  Only an
     ungraceful death (host reboot, SIGKILL, the daemon going down under the
-    container) leaves ``/run/nginx.pid`` behind, because it lives in the
+    container) leaves the pidfile behind, because it lives in the
     container's writable layer rather than on a tmpfs.
 
     ``stale_pid`` is the precondition check: a container that left no pidfile would
     pass vacuously. It need not equal the new entrypoint's pid. ``master_pid`` is
-    what the restarted ``/run/nginx.pid`` names once that is a live master. Raises
+    the restarted container's nginx master, read from its process tree. Raises
     with the exit code if the container stops -- 128+1=129 is the signature of the
     entrypoint being SIGHUPed by its stale pidfile.
     """
@@ -159,26 +163,38 @@ def hard_restart_nginx() -> tuple[str, str]:
 
     stale_pid = _read_stale_pidfile()
     run(["docker", "start", EDGE_NGINX_CONTAINER])
-    return stale_pid, _wait_nginx_master()
+    return stale_pid, wait_nginx_master()
 
 
-def _wait_nginx_master() -> str:
-    """Block until the container runs a live nginx master; return its pid.
+def wait_nginx_master(container: str = EDGE_NGINX_CONTAINER) -> str:
+    """Block until ``container`` runs an nginx master; return its pid, read from the process tree.
 
-    Re-checks the entrypoint's own probe (``live_master_pid``) with no cap.
+    Not from the pidfile: a pidfile at a path nginx does not write would make this wait forever instead of letting
+    the caller assert the mismatch. nginx writes its pidfile before it renames itself ``master process``, so the
+    pidfile is final once this returns. Raises with the exit code and the run's logs if the container stops; re-checks
+    with no cap.
     """
     while True:
-        status, exit_code = _container_state()
-        if status != "running":
-            signal_note = " (128+1: killed by SIGHUP -- see issue #245)" if exit_code == 129 else ""
-            raise AssertionError(
-                f"edge nginx did not come back after an ungraceful restart: status={status!r} "
-                f"exit={exit_code}{signal_note}"
-            )
-        master = live_master_pid()
+        _raise_if_stopped(container)
+        try:
+            master = process_tree_master_pid(container)
+        except AssertionError:
+            _raise_if_stopped(container)  # it stopped between the two reads
+            raise
         if master:
             return master
         time.sleep(0.2)
+
+
+def _raise_if_stopped(container: str) -> None:
+    status, exit_code = _container_state(container)
+    if status == "running":
+        return
+    signal_note = " (128+1: killed by SIGHUP -- see issue #245)" if exit_code == 129 else ""
+    raise AssertionError(
+        f"nginx in {container} stopped before its master came up: status={status!r} "
+        f"exit={exit_code}{signal_note}. Logs:\n{logs_since_last_start(container)}"
+    )
 
 
 def wait_for_portal_through_nginx(client: httpx.Client) -> None:
@@ -210,62 +226,64 @@ def stop_nginx_and_read_run_logs() -> str:
         return logs_since_last_start()
     finally:
         run(["docker", "start", EDGE_NGINX_CONTAINER])
-        _wait_nginx_master()
+        wait_nginx_master()
 
 
-def _exec_in_nginx_result(*argv: str) -> subprocess.CompletedProcess:
-    """Run ``argv`` in the edge container; return the result, or raise per ``_exec_in_nginx``'s contract."""
-    result = subprocess.run(["docker", "exec", EDGE_NGINX_CONTAINER, *argv], capture_output=True, text=True)
+def _exec_in_nginx_result(*argv: str, container: str = EDGE_NGINX_CONTAINER) -> subprocess.CompletedProcess:
+    """Run ``argv`` in ``container``; return the result, or raise per ``_exec_in_nginx``'s contract."""
+    result = subprocess.run(["docker", "exec", container, *argv], capture_output=True, text=True)
     if result.returncode == 0 or (result.returncode == 1 and not result.stderr.strip()):
         return result
-    raise AssertionError(
-        f"probe {argv!r} failed in {EDGE_NGINX_CONTAINER}: exit {result.returncode}: {result.stderr.strip()!r}"
-    )
+    raise AssertionError(f"probe {argv!r} failed in {container}: exit {result.returncode}: {result.stderr.strip()!r}")
 
 
-def _exec_in_nginx(*argv: str) -> str:
-    """Run ``argv`` in the edge container; return its stripped stdout, or "" for "nothing there".
+def _exec_in_nginx(*argv: str, container: str = EDGE_NGINX_CONTAINER) -> str:
+    """Run ``argv`` in ``container``; return its stripped stdout, or "" for "nothing there".
 
     Exit 1 with empty stderr is how every probe used here (missing file, no live master) says "nothing there" -- the
     regression symptom, so it is returned. Any other failure (including docker's own errors) means the probe itself is
     broken and raises with stderr rather than spinning.
     """
-    return _exec_in_nginx_result(*argv).stdout.strip()
+    return _exec_in_nginx_result(*argv, container=container).stdout.strip()
 
 
-def live_master_pid() -> str:
-    """The pid /run/nginx.pid names IF it is a live nginx master, else "".
+def live_master_pid(container: str = EDGE_NGINX_CONTAINER) -> str:
+    """The pid the entrypoint's pidfile names IF it is a live nginx master, else "".
 
     Runs the entrypoint's own probe (``nginx_master_pid`` in pidfile.sh), so the test and the guard agree on what "a
-    live master" means.  Because the entrypoint ends in ``exec nginx``, the master's pid is the one the entrypoint
-    SHELL held; the runtime picks it, so compare readings of one boot with each other, never with a killed
-    container's pid.
+    live master" means and on which file is the pidfile.  Because the entrypoint ends in ``exec nginx``, the master's
+    pid is the one the entrypoint SHELL held; the runtime picks it, so compare readings of one boot with each other,
+    never with a killed container's pid.
     """
-    return _exec_in_nginx("sh", "-c", ". /usr/local/bin/pidfile.sh; nginx_master_pid")
+    return _exec_in_nginx("sh", "-c", ". /usr/local/bin/pidfile.sh; nginx_master_pid", container=container)
 
 
-def process_tree_master_pids() -> list[str]:
-    """The pids of PID 1's children: tini's one supervised process, i.e. the real nginx master.
+# Exits 2 (with cat's stderr) on an unreadable children list, so the caller raises rather than waiting on it. An empty
+# list is "no master yet": tini may not have forked the entrypoint. A child that exits mid-loop is a miss, not a failure.
+_PROCESS_TREE_MASTER_PROBE = """children="$(cat /proc/1/task/1/children)" || exit 2
+for pid in $children; do
+    if grep -qs "master process" "/proc/$pid/cmdline"; then
+        echo "$pid"
+    fi
+done
+exit 0
+"""
 
-    Read from the process tree, independent of ``/run/nginx.pid``, so a test can check
-    the pidfile against what is actually running rather than against itself. Raises
-    on an empty answer: while the container runs, tini always has its child.
+
+def process_tree_master_pid(container: str = EDGE_NGINX_CONTAINER) -> str:
+    """The pid of the nginx master that tini (PID 1) supervises, else "" while there is none yet.
+
+    Read from the process tree, independent of the pidfile, so a test can check the pidfile against what is actually
+    running rather than against itself. Raises if tini's children cannot be read.
     """
-    result = _exec_in_nginx_result("cat", "/proc/1/task/1/children")
-    pids = result.stdout.split()
-    if not pids:
-        raise AssertionError(
-            f"PID 1 reports no children in {EDGE_NGINX_CONTAINER}: exit {result.returncode}, "
-            f"stderr {result.stderr.strip()!r}"
-        )
-    return pids
+    return _exec_in_nginx("sh", "-c", _PROCESS_TREE_MASTER_PROBE, container=container)
 
 
-def logs_since_last_start() -> str:
+def logs_since_last_start(container: str = EDGE_NGINX_CONTAINER) -> str:
     """Container logs from the current run only, so a restart's output is isolated."""
-    started = run(["docker", "inspect", "--format", "{{.State.StartedAt}}", EDGE_NGINX_CONTAINER])
+    started = run(["docker", "inspect", "--format", "{{.State.StartedAt}}", container])
     result = subprocess.run(
-        ["docker", "logs", "--since", started.stdout.strip(), EDGE_NGINX_CONTAINER],
+        ["docker", "logs", "--since", started.stdout.strip(), container],
         capture_output=True,
         text=True,
     )

@@ -136,6 +136,18 @@ def _curl_through_tunnel() -> subprocess.CompletedProcess:
     )
 
 
+def _wait_for_tunnel(name: str) -> subprocess.CompletedProcess:
+    """Retry until a byte comes back through the tunnel. Fails once the server container or sslocal has died."""
+    while (result := _curl_through_tunnel()).returncode != 0:
+        state = docker_inspect(name, "{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}")
+        assert state == "running exit=0 restarts=0", f"{name} died: {state}; curl: {result.stderr!r}"
+        sslocal = subprocess.run(
+            compose("exec", "-T", "ssclient", "pgrep", "-x", "sslocal"), capture_output=True, text=True
+        )
+        assert sslocal.returncode == 0, f"sslocal is gone: {sslocal.stderr!r}; curl: {result.stderr!r}"
+    return result
+
+
 # Tunnel happy path ====================================================================================================
 @pytest.mark.parametrize("plugin", ["v2ray-plugin", "galoshes"])
 def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_user, fresh_connection, plugin):
@@ -230,21 +242,20 @@ def test_tunnel_routes_traffic_after_its_container_restarts(
     name = f"ss-{path_token}"
 
     _login_complete(portal_client, mailpit_client, email)
+    config = portal_client.get(f"/connection/{conn_id}/config")
+    assert config.status_code == 200
     config_path_in_container = "/tmp/client-restart.json"
     subprocess.run(
         compose("exec", "-T", "ssclient", "sh", "-c", f"cat > {config_path_in_container}"),
-        input=portal_client.get(f"/connection/{conn_id}/config").text,
+        input=config.text,
         text=True,
         check=True,
     )
     _launch_sslocal(config_path_in_container)
+    _wait_for_tunnel(name)
 
     subprocess.run(["docker", "restart", name], check=True, capture_output=True)
-
-    # Ends on the first byte through the tunnel, or on the container dying again.
-    while (result := _curl_through_tunnel()).returncode != 0:
-        state = docker_inspect(name, "{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}")
-        assert state == "running exit=0 restarts=0", f"{name} died after a restart: {state}; curl: {result.stderr!r}"
+    result = _wait_for_tunnel(name)
     assert "go-httpbin" in json.loads(result.stdout)["url"]
 
 

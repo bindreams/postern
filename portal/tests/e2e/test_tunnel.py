@@ -136,16 +136,22 @@ def _curl_through_tunnel() -> subprocess.CompletedProcess:
     )
 
 
-def _wait_for_tunnel(name: str) -> subprocess.CompletedProcess:
-    """Retry until a byte comes back through the tunnel. Fails once the server container or sslocal has died."""
+def _wait_for_tunnel(name: str) -> None:
+    """Retry until go-httpbin answers through the tunnel. Fails once the server container or sslocal has died.
+
+    Uncapped: a tunnel that stays wedged with both alive ends at the test's timeout, whose report carries each failed
+    curl's stderr, printed here."""
     while (result := _curl_through_tunnel()).returncode != 0:
+        print(f"tunnel curl failed: {result.stderr!r}")
         state = docker_inspect(name, "{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}")
         assert state == "running exit=0 restarts=0", f"{name} died: {state}; curl: {result.stderr!r}"
         sslocal = subprocess.run(
             compose("exec", "-T", "ssclient", "pgrep", "-x", "sslocal"), capture_output=True, text=True
         )
-        assert sslocal.returncode == 0, f"sslocal is gone: {sslocal.stderr!r}; curl: {result.stderr!r}"
-    return result
+        # pgrep exits 1 silently when nothing matches; a failing `compose exec` says why on stderr.
+        assert sslocal.returncode != 1 or sslocal.stderr, f"sslocal is gone; curl: {result.stderr!r}"
+        assert sslocal.returncode == 0, f"pgrep in ssclient exited {sslocal.returncode}: {sslocal.stderr!r}"
+    assert "go-httpbin" in json.loads(result.stdout)["url"], f"not go-httpbin's answer: {result.stdout!r}"
 
 
 # Tunnel happy path ====================================================================================================
@@ -231,6 +237,8 @@ def test_happy_path_tunnel_routes_traffic(portal_client, mailpit_client, fresh_u
 
 
 # Tunnel after a restart ===============================================================================================
+# A case that also starts the stack took up to 23 s, near the default 30; each curl that times out adds 10 s.
+@pytest.mark.timeout(180)
 @pytest.mark.parametrize("plugin", ["v2ray-plugin", "galoshes"])
 def test_tunnel_routes_traffic_after_its_container_restarts(
     portal_client, mailpit_client, fresh_user, fresh_connection, plugin
@@ -255,8 +263,7 @@ def test_tunnel_routes_traffic_after_its_container_restarts(
     _wait_for_tunnel(name)
 
     subprocess.run(["docker", "restart", name], check=True, capture_output=True)
-    result = _wait_for_tunnel(name)
-    assert "go-httpbin" in json.loads(result.stdout)["url"]
+    _wait_for_tunnel(name)
 
 
 # UDP through galoshes =================================================================================================

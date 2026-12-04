@@ -192,7 +192,8 @@ def _mutations(body: dict) -> dict[str, dict]:
     mutate("PidsLimit unlimited", host("PidsLimit", -1))
     mutate("Tmpfs widened", host("Tmpfs", {**reconciler.SS_TMPFS, "/x": ""}))
     mutate("Tmpfs option changed", host("Tmpfs", {**reconciler.SS_TMPFS, "/tmp": "exec"}))
-    for options in ("exec", "exec,mode=1777,suid"):
+    mutate("cache Tmpfs dropped", host("Tmpfs", {"/tmp": reconciler.SS_TMPFS["/tmp"]}))
+    for options in ("exec", "mode=1777", "exec,mode=1777,suid"):
         mutate(f"cache Tmpfs {options!r}", host("Tmpfs", {**reconciler.SS_TMPFS, "/home/nonroot/.cache": options}))
     for key in (
         "CapDrop", "SecurityOpt", "ReadonlyRootfs", "Memory", "PidsLimit", "Tmpfs", "Init", "RestartPolicy", "LogConfig"

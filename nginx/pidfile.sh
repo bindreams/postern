@@ -3,16 +3,18 @@
 # unit-tested without a container via the PIDFILE / PROC_DIR seams (the same idea
 # as render.sh's TEMPLATE_DIR and edge.sh's EDGE_NGINX).
 #
-# /run is the image's writable layer, not a tmpfs, so a pidfile left behind by an
-# ungracefully stopped container (host reboot, SIGKILL -- a graceful stop makes
-# nginx unlink it) is still present and still names a pid. The entrypoint ends in
-# `exec nginx`, so the pid it records is the entrypoint SHELL's own, and a restarted
-# container's fresh pid namespace usually, but not always, hands that number to the
-# new shell. When it does, a reload racing nginx's startup SIGHUPs the entrypoint,
-# which has installed no handler, and tini reports 128+1=129. The runtime picks the
-# pid, so the clear is unconditional.
+# The pidfile lives in /run/nginx/, the one directory under /run the base image
+# lets its unprivileged user write. That is the image's writable layer, not a
+# tmpfs, so a pidfile left behind by an ungracefully stopped container (host
+# reboot, SIGKILL -- a graceful stop makes nginx unlink it) is still present and
+# still names a pid. The entrypoint ends in `exec nginx`, so the pid it records is
+# the entrypoint SHELL's own, and a restarted container's fresh pid namespace
+# usually, but not always, hands that number to the new shell. When it does, a
+# reload racing nginx's startup SIGHUPs the entrypoint, which has installed no
+# handler, and tini reports 128+1=129. The runtime picks the pid, so the clear is
+# unconditional.
 
-PIDFILE="${PIDFILE:-/run/nginx.pid}"
+PIDFILE="${PIDFILE:-/run/nginx/nginx.pid}"
 PROC_DIR="${PROC_DIR:-/proc}"
 
 # nginx_master_pid: echo the pid named by the pidfile IF it is a live nginx master,

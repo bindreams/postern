@@ -310,8 +310,8 @@ def test_entrypoint_and_nginx_agree_on_the_pidfile_path():
     # pin both sides to one literal, so a base-image bump cannot decouple them
     # behind a green suite.
     conf_tmpl = (_REPO_ROOT / "nginx" / "etc" / "nginx.conf.tmpl").read_text()
-    assert "pid /run/nginx.pid;" in conf_tmpl
-    assert 'PIDFILE="${PIDFILE:-/run/nginx.pid}"' in _PIDFILE_SH.read_text()
+    assert "pid /run/nginx/nginx.pid;" in conf_tmpl
+    assert 'PIDFILE="${PIDFILE:-/run/nginx/nginx.pid}"' in _PIDFILE_SH.read_text()
 
 
 def test_entrypoint_clears_the_stale_pidfile_before_anything_can_signal_it():

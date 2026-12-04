@@ -4,7 +4,9 @@ worker_processes auto;
 # --pid-path, so nginx and nginx-entrypoint.sh's stale-pidfile clear provably
 # name the same file. A base-image bump that moved the default would otherwise
 # turn that clear into a silent no-op and restore #245 with a green suite.
-pid /run/nginx.pid;
+# /run/nginx/ is the base image's own pidfile directory and writable by its
+# unprivileged user; /run itself is not.
+pid /run/nginx/nginx.pid;
 
 events {}
 

@@ -27,16 +27,19 @@ from __future__ import annotations
 
 import socket
 import ssl
+import subprocess
+from pathlib import Path
 
 from ._edge_helpers import (
     EDGE_BASE_URL,
     EDGE_NGINX_CONTAINER,
     hard_restart_nginx,
     live_master_pid,
-    process_tree_master_pids,
     stop_nginx_and_read_run_logs,
     wait_for_portal_through_nginx,
+    wait_nginx_master,
 )
+from ._helpers import E2E_NGINX_IMAGE, run
 
 _FAKE_CF_IP = "203.0.113.42"  # RFC 5737 TEST-NET-3: publicly routable, never real traffic
 _CF_HEADER = "CF-Connecting-IP"
@@ -99,6 +102,48 @@ def test_real_ip_recovered_with_seeded_ranges(e2e_certs, edge_stack, edge_client
     )
 
 
+# Boot test ============================================================================================================
+_BOOT_CONTAINER = "postern-e2e-edge-nginx-boot"
+
+
+def test_the_built_image_boots_nginx_and_records_its_master_in_the_entrypoints_pidfile(e2e_certs: Path):
+    """The image as built starts nginx from its own entrypoint, as its own user, with the shipped config.
+
+    nginx runs as the base image's unprivileged user and writes its pidfile at the `pid` path nginx.conf.tmpl names, so
+    a base image that stops letting that user write there takes nginx down at boot (#352). Runs the image alone, not
+    through ``edge_stack``, so that failure is this test's assertion, with nginx's own message, rather than a setup
+    error in every test of the suite.
+
+    Then the pidfile must name the master: the entrypoint's stale-pidfile clear (#245) reads pidfile.sh's PIDFILE, and
+    a path nginx does not write turns that clear into a silent no-op.
+    """
+    subprocess.run(["docker", "rm", "-f", _BOOT_CONTAINER], capture_output=True, check=False)
+    run([
+        "docker",
+        "run",
+        "--detach",
+        "--name",
+        _BOOT_CONTAINER,
+        "--init",
+        "--network",
+        "none",
+        "--env",
+        "DOMAIN=postern.test",
+        "--mount",
+        f"type=bind,source={e2e_certs.parent.as_posix()},target=/etc/letsencrypt/live/postern.test,readonly",
+        E2E_NGINX_IMAGE,
+    ])
+    try:
+        master_pid = wait_nginx_master(_BOOT_CONTAINER)
+        pidfile_pid = live_master_pid(_BOOT_CONTAINER)
+        assert pidfile_pid == master_pid, (
+            f"the entrypoint's pidfile names {pidfile_pid!r}, not the running nginx master {master_pid!r}: nginx "
+            f"writes its pidfile somewhere else, so the stale-pidfile clear (#245) is a no-op"
+        )
+    finally:
+        subprocess.run(["docker", "rm", "-f", _BOOT_CONTAINER], capture_output=True, check=False)
+
+
 # Restart-path tests ===================================================================================================
 
 
@@ -122,18 +167,15 @@ def test_nginx_survives_an_ungraceful_restart_with_a_stale_pidfile(
     import httpx
 
     stale_pid, master_pid = hard_restart_nginx()
-    # Doubles as the only observation anywhere that nginx really writes the path the
-    # entrypoint clears: a unit test can only compare two string literals.
     assert stale_pid.isdigit(), (
-        f"precondition failed: the killed container left no usable /run/nginx.pid "
+        f"precondition failed: the killed container left no usable pidfile "
         f"(got {stale_pid!r}), so this test exercised none of issue #245 -- check "
         f"that nginx still writes the pidfile the entrypoint clears"
     )
-    # hard_restart_nginx already waited for a pidfile naming a live master; it must
-    # be the master actually running, or a reload has no valid target.
-    tree_pids = process_tree_master_pids()
-    assert master_pid in tree_pids, (
-        f"/run/nginx.pid names {master_pid!r}, which is not the nginx master running under PID 1 ({tree_pids!r})"
+    # The pidfile must name the master actually running, or a reload has no valid target.
+    pidfile_pid = live_master_pid()
+    assert pidfile_pid == master_pid, (
+        f"the pidfile names {pidfile_pid!r}, which is not the nginx master running under PID 1 ({master_pid!r})"
     )
 
     # A live master is not yet a usable proxy: prove it serves TLS and reaches the portal.

@@ -77,12 +77,12 @@ edge_start_watcher() {
 	# started yet (the entrypoint execs it the moment this returns) and its own
 	# startup config read picks that file up, so there is nothing to apply here.
 	# Do NOT call edge_reload: `nginx -s reload` is a blind kill(SIGHUP) on
-	# whatever pid /run/nginx.pid names, that file outlives the container process,
-	# and `exec nginx` makes the recorded pid the entrypoint SHELL's own -- which a
-	# restarted container's fresh pid namespace can hand back to the new shell. The
-	# reload then SIGHUPs the entrypoint, which has no trap, so the container dies
-	# 128+1=129 and nginx never rewrites the pidfile. The runtime picks the pid, so
-	# only the entrypoint's unconditional clear makes this safe.
+	# whatever pid /run/nginx/nginx.pid names, that file outlives the container
+	# process, and `exec nginx` makes the recorded pid the entrypoint SHELL's own
+	# -- which a restarted container's fresh pid namespace can hand back to the
+	# new shell. The reload then SIGHUPs the entrypoint, which has no trap, so the
+	# container dies 128+1=129 and nginx never rewrites the pidfile. The runtime
+	# picks the pid, so only the entrypoint's unconditional clear makes this safe.
 	# If no ranges exist yet, warn -- nginx runs without recovered client IPs until
 	# the provisioner publishes ranges and this watcher reloads.
 	if ! ls "$EDGE_DIR"/*.conf >/dev/null 2>&1; then

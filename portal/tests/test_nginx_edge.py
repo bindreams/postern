@@ -15,6 +15,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import NameOID
 
+from .e2e._edge_helpers import NGINX_PIDFILE
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EDGE_SH = _REPO_ROOT / "nginx" / "edge.sh"
 _PIDFILE_SH = _REPO_ROOT / "nginx" / "pidfile.sh"
@@ -308,10 +310,14 @@ def test_entrypoint_and_nginx_agree_on_the_pidfile_path():
     # A clear that names a file nginx doesn't write is a silent no-op, and the path
     # would otherwise be the base image's own default. State it in the config and
     # pin both sides to one literal, so a base-image bump cannot decouple them
-    # behind a green suite.
+    # behind a green suite. The e2e config and the e2e helper's `docker cp` path
+    # are pinned to the same literal.
     conf_tmpl = (_REPO_ROOT / "nginx" / "etc" / "nginx.conf.tmpl").read_text()
     assert "pid /run/nginx/nginx.pid;" in conf_tmpl
     assert 'PIDFILE="${PIDFILE:-/run/nginx/nginx.pid}"' in _PIDFILE_SH.read_text()
+    e2e_conf = (_REPO_ROOT / "portal" / "tests" / "e2e" / "nginx.conf").read_text()
+    assert "pid /run/nginx/nginx.pid;" in e2e_conf
+    assert NGINX_PIDFILE == "/run/nginx/nginx.pid"
 
 
 def test_entrypoint_clears_the_stale_pidfile_before_anything_can_signal_it():

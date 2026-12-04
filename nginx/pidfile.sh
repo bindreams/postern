@@ -43,7 +43,7 @@ nginx_master_pid() {
 # clear_stale_pidfile: remove the pidfile, reporting which arm ran.
 #
 # Best-effort: absence is hygiene, not a startup precondition, and nginx rewrites
-# the file anyway -- an unlink failure (an unwritable /run after a uid change, say)
+# the file anyway -- an unlink failure (an unwritable /run/nginx/ after a uid change, say)
 # must not become the new reason nginx never boots. It is logged rather than
 # swallowed, because a silent failure here is indistinguishable from success and
 # leaves the container armed for #245.

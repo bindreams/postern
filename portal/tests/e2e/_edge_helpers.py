@@ -143,7 +143,7 @@ def hard_restart_nginx() -> tuple[str, str]:
 
     This is the host-reboot path, and it is NOT what ``seed_edge_ranges`` does.
     ``docker restart`` is graceful: nginx catches SIGTERM and unlinks its own
-    pidfile, so the container comes back with clean ``/run`` state.  That is why
+    pidfile, so the container comes back with clean ``/run/nginx/`` state.  That is why
     every restart this suite already performs stays green regardless of issue
     #245 -- and why the bug survived in production for twelve weeks.  Only an
     ungraceful death (host reboot, SIGKILL, the daemon going down under the
@@ -258,19 +258,25 @@ def live_master_pid(container: str = EDGE_NGINX_CONTAINER) -> str:
     return _exec_in_nginx("sh", "-c", ". /usr/local/bin/pidfile.sh; nginx_master_pid", container=container)
 
 
+# Exits 2 (with cat's stderr) on an unreadable children list, so the caller raises rather than waiting on it. An empty
+# list is "no master yet": tini may not have forked the entrypoint. A child that exits mid-loop is a miss, not a failure.
+_PROCESS_TREE_MASTER_PROBE = """children="$(cat /proc/1/task/1/children)" || exit 2
+for pid in $children; do
+    if grep -qs "master process" "/proc/$pid/cmdline"; then
+        echo "$pid"
+    fi
+done
+exit 0
+"""
+
+
 def process_tree_master_pid(container: str = EDGE_NGINX_CONTAINER) -> str:
     """The pid of the nginx master that tini (PID 1) supervises, else "" while there is none yet.
 
     Read from the process tree, independent of the pidfile, so a test can check the pidfile against what is actually
-    running rather than against itself.
+    running rather than against itself. Raises if tini's children cannot be read.
     """
-    return _exec_in_nginx(
-        "sh",
-        "-c",
-        'for pid in $(cat /proc/1/task/1/children); do grep -qs "master process" "/proc/$pid/cmdline" && echo "$pid"; '
-        "done",
-        container=container,
-    )
+    return _exec_in_nginx("sh", "-c", _PROCESS_TREE_MASTER_PROBE, container=container)
 
 
 def logs_since_last_start(container: str = EDGE_NGINX_CONTAINER) -> str:

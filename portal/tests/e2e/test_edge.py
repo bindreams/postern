@@ -118,22 +118,23 @@ def test_the_built_image_boots_nginx_and_records_its_master_in_the_entrypoints_p
     a path nginx does not write turns that clear into a silent no-op.
     """
     subprocess.run(["docker", "rm", "-f", _BOOT_CONTAINER], capture_output=True, check=False)
-    run([
-        "docker",
-        "run",
-        "--detach",
-        "--name",
-        _BOOT_CONTAINER,
-        "--init",
-        "--network",
-        "none",
-        "--env",
-        "DOMAIN=postern.test",
-        "--mount",
-        f"type=bind,source={e2e_certs.parent.as_posix()},target=/etc/letsencrypt/live/postern.test,readonly",
-        E2E_NGINX_IMAGE,
-    ])
     try:
+        # Inside the try: `docker run` can create the container and then fail to start it.
+        run([
+            "docker",
+            "run",
+            "--detach",
+            "--name",
+            _BOOT_CONTAINER,
+            "--init",
+            "--network",
+            "none",
+            "--env",
+            "DOMAIN=postern.test",
+            "--mount",
+            f"type=bind,source={e2e_certs.parent.as_posix()},target=/etc/letsencrypt/live/postern.test,readonly",
+            E2E_NGINX_IMAGE,
+        ])
         master_pid = wait_nginx_master(_BOOT_CONTAINER)
         pidfile_pid = live_master_pid(_BOOT_CONTAINER)
         assert pidfile_pid == master_pid, (

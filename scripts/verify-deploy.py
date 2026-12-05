@@ -1131,20 +1131,21 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         prog="verify-deploy.py",
         description="Assert every running container is on an image built from this checkout.",
     )
-    parser.add_argument(
+    print_modes = parser.add_mutually_exclusive_group()
+    print_modes.add_argument(
         "--print-revision",
         action="store_true",
         help="Print the revision a build from --repo would carry, and exit. Export this "
         "as GIT_REVISION before building so both halves agree.",
     )
-    parser.add_argument(
+    print_modes.add_argument(
         "--print-shell-overrides",
         action="store_true",
         help="Read `docker compose config --no-interpolate --format json` on stdin and print, one per "
         "line, the variables compose passes to a service that are exported in this shell and change "
         "what compose resolves (names only), then exit."
     )
-    parser.add_argument(
+    print_modes.add_argument(
         "--print-tunnel-network",
         action="store_true",
         help="Read `docker compose config --format json` on stdin, print the name of the network the portal "

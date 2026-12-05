@@ -621,6 +621,15 @@ def test_warns_by_name_when_the_shell_exports_a_variable_compose_passes_through(
     assert warned_at < next(i for i, a in enumerate(tools) if a.startswith("compose build"))
 
 
+def test_the_override_warning_comes_before_the_tunnel_network_refusal(tmp_path):
+    """An exported SHADOWSOCKS_NETWORK changes which network the refusal names; the operator needs to see why."""
+    proc, _calls = _run(tmp_path, FAKE_SHELL_OVERRIDES="SHADOWSOCKS_NETWORK", **IPV4_ONLY)
+    assert proc.returncode != 0
+    warned = proc.stderr.find("exported in this shell, overriding .env or its default: SHADOWSOCKS_NETWORK")
+    assert warned != -1, proc.stderr
+    assert warned < proc.stderr.index("created without IPv6")
+
+
 def test_no_override_warning_when_the_shell_exports_nothing_compose_passes_through(tmp_path):
     proc, _calls = _run(tmp_path)
     assert proc.returncode == 0, proc.stderr

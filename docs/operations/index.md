@@ -126,13 +126,21 @@ notice up front whenever the provisioner is in the active profile set.
 
 The tunnel network (`shadowsocks`, or your `SHADOWSOCKS_NETWORK`) is created with IPv6. A network an older deploy
 created without it has to be recreated once, and Compose cannot do that while tunnel containers are attached to it, so
-`deploy.sh` refuses before it builds or stops anything. Recreate it by hand; the portal and every tunnel are down from
-the `down` until the deploy finishes:
+`deploy.sh` refuses before it builds or stops anything. Recreate it by hand. The refused run has already fetched and
+checked this checkout, so build the images next, while the old stack still serves; `deploy.sh` then rebuilds them from
+cache. The portal and every tunnel are down from `docker compose down` until `deploy.sh` finishes:
 
 ```bash
+# Build everything deploy.sh builds, as it builds it. Use your SHADOWSOCKS_IMAGE in place of local/shadowsocks-server.
+GIT_REVISION="$(scripts/verify-deploy.py --print-revision)"
+export GIT_REVISION
+docker compose build
+docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t local/shadowsocks-server .
+
+# The outage starts here. Use your SHADOWSOCKS_NETWORK in place of `shadowsocks`.
 docker compose down
 docker network inspect shadowsocks  # must fail: No such network
-scripts/deploy.sh
+scripts/deploy.sh --no-fetch  # the refused run already fetched; the outage ends when this finishes
 ```
 
 `docker compose down` stops the portal, which removes its tunnel containers, then removes the network. If the network

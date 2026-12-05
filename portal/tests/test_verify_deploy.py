@@ -1875,6 +1875,25 @@ def test_print_revision_mode_emits_one_line(repo):
     assert len(out.strip().splitlines()) == 1
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--print-revision", "--print-shell-overrides"],
+        ["--print-revision", "--print-tunnel-network"],
+        ["--print-shell-overrides", "--print-tunnel-network"],
+    ],
+)
+def test_two_print_modes_are_a_usage_error(flags, monkeypatch, capsys):
+    """Each mode prints one answer and exits; a second one would be silently ignored."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    with pytest.raises(SystemExit) as exc:
+        vd.main(flags)
+    assert exc.value.code == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "not allowed with argument" in out.err
+
+
 def test_parse_args_defaults_both_dirs_to_the_repo_root():
     args = vd.parse_args([])
     assert args.project_dir == vd.REPO_ROOT

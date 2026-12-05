@@ -66,6 +66,7 @@ MUST_KEEP_CODE = [
     ("operations/index.md", "scripts/deploy.sh", "scripts/deploy.sh"),
     ("getting-started.md", "scripts/deploy.sh", "scripts/deploy.sh"),
     ("operations/index.md", "--allow-branch", "scripts/deploy.sh"),
+    ("operations/index.md", "Recreating the tunnel network with IPv6", "scripts/deploy.sh"),
     ("operations/cli.md", "--wait-timeout", "portal/src/postern/cli.py"),
 ]
 

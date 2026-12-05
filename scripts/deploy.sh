@@ -466,8 +466,9 @@ main() {
     check_revision
     check_docker_engine
     check_compose_config
-    check_tunnel_network
+    # Before the network check: an exported SHADOWSOCKS_NETWORK changes which network it inspects.
     warn_shell_overrides
+    check_tunnel_network
     print_preflight
     resolve_git_revision
     build_shadowsocks_image

@@ -135,6 +135,14 @@ scripts/deploy.sh
 docker network inspect --format '{{.EnableIPv6}}' shadowsocks   # must print true
 ```
 
+If `docker network inspect shadowsocks` still succeeds after the `down`, containers are still attached to it; list them
+with `docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' shadowsocks`. `ss-*` containers the
+portal did not remove during its shutdown are this deployment's when their `postern.instance` label is your
+[instance id](#instance-identity); remove those with
+`docker rm -f $(docker ps -aq --filter label=postern.managed=true --filter label=postern.instance=<id>)` and check again.
+Deployments that share the network (the default for co-located deployments) hold it too: take each of them down the
+same way, then deploy each one.
+
 ### Deploying by hand
 
 The same sequence, spelled out, for debugging or a host without `deploy.sh`:

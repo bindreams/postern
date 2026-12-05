@@ -9,18 +9,16 @@ import io
 import json
 import os
 import subprocess
+import uuid
 import sys
 from pathlib import Path
 
 import pytest
 
-from postern.settings import Settings
-
 from ._compose import (
-    PRODUCTION_CHAINS,
     compose_project,
     load_verify_deploy,
-    resolve_compose,
+    require_docker_daemon,
     run_compose_config,
     scrubbed_names,
 )
@@ -1254,62 +1252,166 @@ def test_print_shell_overrides_rejects_unparseable_input(monkeypatch, capsys):
     assert "verify-deploy:" in capsys.readouterr().err
 
 
-# Tunnel network name --------------------------------------------------------------------------------------------------
-_SETTINGS_NETWORK_DEFAULT = Settings.model_fields["shadowsocks_network"].default
+# Networks a deploy would recreate -------------------------------------------------------------------------------------
+def _event(id_: str, text: str, status: str = "Working") -> str:
+    return json.dumps({"id": id_, "status": status, "text": text})
+
+
+# Compose 5.7.0's `--progress json` plan for `up -d --build --dry-run`, one event per line.
+_PLAN_RECREATE = [
+    _event("Container p-web-1", "Stopping"),
+    _event("Container p-web-1", "Stopped", "Done"),
+    _event("Network ss", "Removing"),
+    _event("Network ss", "Removed", "Done"),
+    _event("Network ss", "Creating"),
+    _event("Network ss", "Created", "Done"),
+    _event("Container p-web-1", "Starting"),
+    _event("Container p-web-1", "Started", "Done"),
+]
+_PLAN_CREATE = [
+    _event("Network ss", "Creating"),
+    _event("Network ss", "Created", "Done"),
+    _event("Container p-web-1", "Creating"),
+    _event("Container p-web-1", "Created", "Done"),
+]
+_PLAN_UNCHANGED = [_event("Image web", "Built", "Done"), _event("Container p-web-1", "Running", "Done")]
 
 
 @pytest.mark.parametrize(
-    "portal, expected",
+    "lines, expected",
     [
-        ({"environment": {"SHADOWSOCKS_NETWORK": "ss-net"}}, "ss-net"),
-        ({"environment": ["SHADOWSOCKS_NETWORK=ss-net"]}, "ss-net"),
-        ({"environment": {"shadowsocks_network": "ss-net"}}, "ss-net"),  # Settings matches names case-insensitively
-        ({"environment": {}}, _SETTINGS_NETWORK_DEFAULT),
-        ({"environment": {"SHADOWSOCKS_NETWORK": None}}, _SETTINGS_NETWORK_DEFAULT),  # passthrough compose left unset
-        ({"environment": ["SHADOWSOCKS_NETWORK"]}, _SETTINGS_NETWORK_DEFAULT),
-        ({"environment": {"SHADOWSOCKS_NETWORK": ""}}, ""),  # Settings keeps an empty value: a value, not unset
-        (None, _SETTINGS_NETWORK_DEFAULT),
+        (_PLAN_RECREATE, ["ss"]),
+        (_PLAN_CREATE, []),
+        (_PLAN_UNCHANGED, []),
+        (
+            [_event("Network b", "Removing"),
+             _event("Network a", "Removing"),
+             _event("Network b", "Removed")],
+            ["a", "b"],
+        ),
+        ([_event("Network ss", "Removed", "Done"), *_PLAN_UNCHANGED], ["ss"]),
+        # Compose's own warnings stay plain text under --progress json.
+        (["WARN[0000] a warning", *_PLAN_RECREATE, ""], ["ss"]),
+        ([_event("Container ss", "Removing"),
+          _event("Volume ss", "Removing"), *_PLAN_UNCHANGED], []),
     ],
+    ids=["recreate", "create", "unchanged", "two", "removed only", "warnings", "not a network"],
 )
-def test_the_tunnel_network_is_the_one_the_portal_is_given(portal, expected):
-    config = {"services": {} if portal is None else {"portal": portal}}
-    assert vd.resolve_tunnel_network(config) == expected
+def test_the_networks_a_plan_recreates(lines, expected):
+    assert vd.plan_recreated_networks("\n".join(lines)) == expected
 
 
-def test_print_tunnel_network_prints_the_name(monkeypatch, capsys):
-    config = {"services": {"portal": {"environment": {"SHADOWSOCKS_NETWORK": "ss-net"}}}}
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(config)))
-    assert vd.main(["--print-tunnel-network"]) == 0
-    assert capsys.readouterr().out == "ss-net\n"
+@pytest.mark.parametrize(
+    "plan",
+    [
+        "",
+        " Network ss Removing\n Network ss Removed\n Container p-web-1 Running\n",
+        '["Network ss", "Removing"]\n{"id": "Network ss"}\n',
+    ],
+    ids=["empty", "plain text", "no events"],
+)
+def test_a_plan_without_events_is_an_error(plan):
+    """A plan compose did not write as events could hide a removal."""
+    with pytest.raises(vd.CollectError, match="no plan"):
+        vd.plan_recreated_networks(plan)
 
 
-@pytest.mark.parametrize("config", _MALFORMED_CONFIGS.values(), ids=_MALFORMED_CONFIGS.keys())
-def test_print_tunnel_network_exits_two_with_a_message_on_a_config_of_an_unexpected_shape(config, monkeypatch, capsys):
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(config)))
-    assert vd.main(["--print-tunnel-network"]) == 2
+class _PlanRunner:
+    """Answers every call with `result`."""
+
+    def __init__(self, result):
+        self.result = result
+        self.calls: list[tuple[list[str], Path | None]] = []
+
+    def __call__(self, argv, cwd):
+        self.calls.append((list(argv), cwd))
+        return self.result
+
+
+def test_print_recreated_networks_plans_the_deploys_own_up(tmp_path, monkeypatch, capsys):
+    runner = _PlanRunner(vd.Completed(0, "", "\n".join(_PLAN_RECREATE)))
+    monkeypatch.setattr(vd, "run_command", runner)
+    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == "ss\n"
+    # deploy.sh's compose_up runs `docker compose up -d --build`.
+    assert runner.calls == [(["docker", "compose", "--progress", "json", "up", "-d", "--build", "--dry-run"], tmp_path)]
+
+
+def test_print_recreated_networks_prints_nothing_when_no_network_is_recreated(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(vd, "run_command", _PlanRunner(vd.Completed(0, "", "\n".join(_PLAN_UNCHANGED))))
+    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "result",
+    [vd.Completed(1, "", "unknown flag: --dry-run"),
+     vd.Completed(0, "", " Container p-web-1 Running")],
+    ids=["compose failed", "no events"],
+)
+def test_print_recreated_networks_exits_two_without_a_plan(tmp_path, monkeypatch, capsys, result):
+    monkeypatch.setattr(vd, "run_command", _PlanRunner(result))
+    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 2
     out = capsys.readouterr()
     assert out.out == ""
-    assert out.err.startswith("verify-deploy: compose config: ") and "Traceback" not in out.err
+    assert out.err.startswith("verify-deploy: ") and result.stderr.strip() in out.err
 
 
-@pytest.mark.parametrize("stdin", [None, io.StringIO("not json")], ids=["closed", "not json"])
-def test_print_tunnel_network_exits_two_without_a_usable_config(stdin, monkeypatch, capsys):
-    monkeypatch.setattr("sys.stdin", stdin)
-    assert vd.main(["--print-tunnel-network"]) == 2
-    out = capsys.readouterr()
-    assert out.out == ""
-    assert "--print-tunnel-network needs compose config JSON on stdin" in out.err and "Traceback" not in out.err
+# Real daemon: compose's own plan for the network definitions a deploy meets. Scratch images, never started: no pull,
+# no network. Containers attached from outside the project do not change the plan (measured by hand).
+_PLAN_NETWORKS = {
+    "ipv4": "",
+    "ipv6 by driver option": '    driver_opts:\n      com.docker.network.enable_ipv6: "true"\n',
+    "ipv6": "    enable_ipv6: true\n",
+}
 
 
-@pytest.mark.compose_cli
-@pytest.mark.parametrize("files", PRODUCTION_CHAINS, ids=["+".join(files) for files in PRODUCTION_CHAINS])
-@pytest.mark.parametrize("dotenv", [{}, {"SHADOWSOCKS_NETWORK": "ss-renamed"}], ids=["default", "renamed"])
-def test_the_tunnel_network_is_the_network_compose_creates(tmp_path, files, dotenv):
-    """deploy.sh inspects this name before `compose up`: it must be the network compose.yaml creates for tunnels."""
-    project = compose_project(tmp_path, files, {"SECRET_KEY": "k", "DOMAIN": "postern.test", **dotenv})
-    config = resolve_compose(project, files, {"COMPOSE_PROFILES": "with-mta,with-cert-renewal,with-edge"})
-    assert vd.resolve_tunnel_network(config) == config["networks"]["shadowsocks"]["name"]
-    assert config["networks"]["shadowsocks"]["name"] == dotenv.get("SHADOWSOCKS_NETWORK", "shadowsocks")
+def _plan_project(directory: Path, name: str, network: str) -> None:
+    (directory / "idle").mkdir(exist_ok=True)
+    (directory / "idle" / "Dockerfile").write_text('FROM scratch\nCMD ["/never-started"]\n', encoding="utf-8")
+    (directory / "compose.yaml").write_text(
+        f"name: {name}\n"
+        "services:\n"
+        "  idle:\n"
+        "    build: ./idle\n"
+        f"    image: {name}-idle:test\n"
+        "    networks: [tunnels]\n"
+        "networks:\n"
+        "  tunnels:\n"
+        f"    name: {name}-tunnels\n"
+        "    driver: bridge\n" + _PLAN_NETWORKS[network],
+        encoding="utf-8",
+    )
+
+
+def _compose(directory: Path, *args: str) -> None:
+    # Failure bound on a child process, below pyproject's `timeout = 30`.
+    subprocess.run(["docker", "compose", *args], cwd=directory, check=True, capture_output=True, timeout=20)
+
+
+@pytest.mark.compose_daemon
+@pytest.mark.parametrize(
+    "deployed, deploying, recreated",
+    [
+        ("ipv4", "ipv6", True),
+        ("ipv6 by driver option", "ipv6", True),  # IPv6 already on, from another definition
+        ("ipv6", "ipv6", False),
+        (None, "ipv6", False),
+    ],
+    ids=["ipv4 to ipv6", "ipv6 by driver option to ipv6", "unchanged", "absent"],
+)
+def test_the_plan_names_the_networks_compose_would_recreate(tmp_path, capsys, deployed, deploying, recreated):
+    require_docker_daemon("it plans a compose deploy against real networks")
+    name = f"postern-plan-{uuid.uuid4().hex[:12]}"
+    try:
+        if deployed is not None:
+            _plan_project(tmp_path, name, deployed)
+            _compose(tmp_path, "up", "--no-start", "--build")
+        _plan_project(tmp_path, name, deploying)
+        assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
+        assert capsys.readouterr().out == (f"{name}-tunnels\n" if recreated else "")
+    finally:
+        _compose(tmp_path, "down", "--rmi", "all")
 
 
 # Instance resolution --------------------------------------------------------------------------------------------------
@@ -1879,8 +1981,8 @@ def test_print_revision_mode_emits_one_line(repo):
     "flags",
     [
         ["--print-revision", "--print-shell-overrides"],
-        ["--print-revision", "--print-tunnel-network"],
-        ["--print-shell-overrides", "--print-tunnel-network"],
+        ["--print-revision", "--print-recreated-networks"],
+        ["--print-shell-overrides", "--print-recreated-networks"],
     ],
 )
 def test_two_print_modes_are_a_usage_error(flags, monkeypatch, capsys):

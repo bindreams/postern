@@ -4,7 +4,7 @@ Postern deploys with Docker Compose on a single host. The minimal deployment is 
 
 Every topology needs:
 
-- Docker Engine 27.0 or newer and Docker Compose v2. The `shadowsocks` network is created with IPv6, so tunnels can reach IPv6 destinations: Docker 27.0 is the first version that gives such a network an IPv6 subnet of its own and NATs its outbound IPv6 traffic without daemon configuration. With Docker's default iptables firewall backend, the host must have the `ip6_tables` kernel module loaded.
+- Docker Engine 27.0 or newer and Docker Compose 2.29 or newer. The `shadowsocks` network is created with IPv6, so tunnels can reach IPv6 destinations: Docker 27.0 is the first version that gives such a network an IPv6 subnet of its own and NATs its outbound IPv6 traffic without daemon configuration. Leave the daemon's `ip6tables` and `ip-forward` options at their default, `true`: with either off, tunnels get an IPv6 address and route but no IPv6 destination answers. With Docker's default iptables firewall backend, the host must have the `ip6_tables` kernel module loaded. `scripts/deploy.sh` reads Compose's plan as JSON, which Compose 2.29 added.
 - A public domain you control (`postern.example.com` throughout these docs).
 - A free Docker Hub account with a Personal Access Token: the base images come from [Docker Hardened Images](https://docs.docker.com/dhi/) (`dhi.io`), whose catalog is free but requires authenticated pulls. Run `docker login dhi.io` with your Docker Hub username and PAT before the first build.
 

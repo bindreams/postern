@@ -90,8 +90,8 @@ git pull
 scripts/deploy.sh
 ```
 
-`deploy.sh` refuses to run on a Docker Engine older than 27.0, with a tunnel network created without IPv6
-([below](#recreating-the-tunnel-network-with-ipv6)), from a dirty worktree, or from a checkout that is behind or
+`deploy.sh` refuses to run on a Docker Engine older than 27.0, when Compose would recreate a network
+([below](#recreating-a-network)), from a dirty worktree, or from a checkout that is behind or
 diverged from `origin/main`, stamps the revision it is building into every image
 (`GIT_REVISION`, so a deploy that silently did not happen can be detected
 afterwards), builds `local/shadowsocks-server` from the repo root (compose does not
@@ -122,13 +122,14 @@ provisioner that cannot reach its DNS provider blocks startup rather than degrad
 and `deploy.sh` will sit in `compose up` until it resolves. `deploy.sh` prints this
 notice up front whenever the provisioner is in the active profile set.
 
-### Recreating the tunnel network with IPv6
+### Recreating a network
 
-The tunnel network (`shadowsocks`, or your `SHADOWSOCKS_NETWORK`) is created with IPv6. A network an older deploy
-created without it has to be recreated once, and Compose cannot do that while tunnel containers are attached to it, so
-`deploy.sh` refuses before it builds or stops anything. Recreate it by hand. The refused run has already fetched and
-checked this checkout, so build the images next, while the old stack still serves; `deploy.sh` then rebuilds them from
-cache. The portal and every tunnel are down from `docker compose down` until `deploy.sh` finishes:
+Compose recreates a network whose definition changed, as the tunnel network's did when it gained IPv6. It stops the
+stack first, then fails if anything outside the stack is attached to the network, such as tunnel containers, and leaves
+the stack stopped. So `deploy.sh` asks Compose for its plan (`docker compose up -d --build --dry-run`) and refuses,
+before it builds or stops anything, when the plan recreates a network. Recreate it by hand. The refused run has already
+fetched and checked this checkout, so build the images next, while the old stack still serves; `deploy.sh` then
+rebuilds them from cache. The portal and every tunnel are down from `docker compose down` until `deploy.sh` finishes:
 
 ```bash
 # Build everything deploy.sh builds, as it builds it. Use your SHADOWSOCKS_IMAGE in place of local/shadowsocks-server.
@@ -137,15 +138,15 @@ export GIT_REVISION
 docker compose build
 docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t local/shadowsocks-server .
 
-# The outage starts here. Use your SHADOWSOCKS_NETWORK in place of `shadowsocks`.
+# The outage starts here. Use each network the refusal named in place of `shadowsocks`.
 docker compose down
 docker network inspect shadowsocks  # must fail: No such network
-scripts/deploy.sh --no-fetch  # the refused run already fetched; the outage ends when this finishes
+scripts/deploy.sh --no-fetch  # the refused run already fetched
 ```
 
-`docker compose down` stops the portal, which removes its tunnel containers, then removes the network. If the network
-is still there, something outside this stack is attached to it, such as another Postern deployment sharing the network
-or tunnel containers a failed shutdown left behind. List them with
+`docker compose down` stops the portal, which removes its tunnel containers, then removes the stack's networks. If a
+network is still there, something outside this stack is attached to it, such as another Postern deployment sharing the
+network or tunnel containers a failed shutdown left behind. List them with
 `docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' shadowsocks`, stop or remove them, and run
 the steps again.
 
@@ -164,9 +165,9 @@ export GIT_REVISION
 # the reconciler spawns it at runtime.
 docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t local/shadowsocks-server .
 
-# A tunnel network created without IPv6 must be recreated first: see "Recreating the
-# tunnel network with IPv6" above. Use your SHADOWSOCKS_NETWORK in place of `shadowsocks`.
-docker network inspect --format '{{.EnableIPv6}}' shadowsocks  # must print true, or fail: No such network
+# A network Compose would recreate must be recreated by hand first: see "Recreating a
+# network" above.
+docker compose up -d --build --dry-run  # must print no "Network ... Removing" line
 
 # Rebuild and restart the rest of the stack
 docker compose up -d --build

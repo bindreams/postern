@@ -21,6 +21,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import ModuleType
 
+import pytest
 import yaml
 
 from postern.settings import Settings
@@ -104,6 +105,35 @@ _narrow_implicit_resolver(ComposeLoader, "tag:yaml.org,2002:float", _YAML_1_2_FL
 # (YAML 1.1) bool resolver, which already agrees with that coercion, is the
 # correct default to leave in place. See
 # test_load_compose_reads_legacy_bool_spellings_as_booleans in test__compose.py.
+
+
+# Docker daemon ========================================================================================================
+def _in_ci() -> bool:
+    """CI systems set `$CI` to `true`, `1` or similar; only unset, empty, `0` and `false` mean a developer machine."""
+    return os.environ.get("CI", "").lower() not in ("", "0", "false")
+
+
+def require_docker_daemon(purpose: str) -> None:
+    """Skip the calling test when the docker CLI says it cannot reach a daemon. Never skip on elapsed time: a CLI that
+    does not answer within the bound fails, as does any missing daemon in CI (the workflow provisions one)."""
+    try:
+        # Failure bound on a child process (the CLI against an unreachable remote host can hang), below pyproject's
+        # `timeout = 30`.
+        info = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False, timeout=10)
+    except subprocess.TimeoutExpired:
+        pytest.fail("`docker info` did not answer within 10 s: cannot tell whether a Docker daemon is reachable")
+    except OSError as exc:
+        reason = f"the docker CLI cannot be run ({exc})"
+    else:
+        if info.returncode == 0:
+            return
+        lines = info.stderr.strip().splitlines()
+        reason = f"`docker info` exited {info.returncode}: {lines[-1] if lines else 'no message'}"
+    message = f"no reachable Docker daemon: {reason} ({purpose})"
+    if _in_ci():
+        pytest.fail(message)
+    pytest.skip(message)
+
 
 # Glob-derived compose file lists ======================================================================================
 E2E_COMPOSE_DIR = REPO_ROOT / "portal" / "tests" / "e2e"

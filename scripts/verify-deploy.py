@@ -157,7 +157,6 @@ def git_revision(repo: Path) -> str:
 MANAGED_FILTER = "label=postern.managed=true"
 INSTANCE_LABEL = "postern.instance"
 DEFAULT_SS_IMAGE = "local/shadowsocks-server"
-DEFAULT_SS_NETWORK = "shadowsocks"
 # `docker compose run` leftovers carry the project AND service labels. Including
 # them would shadow the real container in the service lookup, or be reported as
 # an orphan.
@@ -307,14 +306,6 @@ def resolve_ss_image(config: dict, flag: str) -> str:
     if flag:
         return flag
     return _portal_env(config).get("SHADOWSOCKS_IMAGE") or DEFAULT_SS_IMAGE
-
-
-def resolve_tunnel_network(config: dict) -> str:
-    """The name of the network the portal attaches tunnels to: its compose-resolved SHADOWSOCKS_NETWORK, which
-    compose.yaml also gives the network itself, else the portal's default. An empty value is a value, as in Settings.
-    """
-    network = _portal_env(config).get("SHADOWSOCKS_NETWORK")
-    return DEFAULT_SS_NETWORK if network is None else network
 
 
 # The only instance ids the portal and the docker-proxy accept; stated again here because this script imports nothing
@@ -740,6 +731,45 @@ def collect(run: Runner, project_dir: Path, ss_image_flag: str = "", *, tunnels:
     )
 
 
+# Networks a deploy would recreate =====================================================================================
+# deploy.sh's `docker compose up -d --build`, planned only. Compose writes the plan to stderr, one JSON event per line.
+PLAN_ARGV = ("docker", "compose", "--progress", "json", "up", "-d", "--build", "--dry-run")
+
+
+def plan_recreated_networks(plan: str) -> list[str]:
+    """The networks a compose `--progress json` plan removes to recreate them, sorted.
+
+    Raises CollectError when the plan holds no events: text compose did not write as events could hide a removal.
+    """
+    networks: set[str] = set()
+    events = 0
+    for line in plan.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # compose's own warnings stay plain text
+        if not (isinstance(event, dict) and isinstance(event.get("id"), str) and isinstance(event.get("text"), str)):
+            continue
+        events += 1
+        kind, _, name = event["id"].partition(" ")
+        if kind == "Network" and event["text"] in ("Removing", "Removed"):
+            networks.add(name)
+    if not events:
+        raise CollectError(
+            "docker compose up --dry-run printed no plan events (Postern needs Docker Compose 2.29 or newer); "
+            f"it printed: {plan.strip() or 'nothing'}"
+        )
+    return sorted(networks)
+
+
+def recreated_networks(run: Runner, project_dir: Path) -> list[str]:
+    """The networks `docker compose up -d --build` in `project_dir` would remove and recreate. Raises CollectError."""
+    result = run(PLAN_ARGV, project_dir)
+    if result.returncode != 0:
+        raise CollectError(f"docker compose up --dry-run failed: {result.stderr.strip()}")
+    return plan_recreated_networks(result.stderr)
+
+
 # Evaluation ===========================================================================================================
 # Fix hints must be copy-pasteable and must actually fix the thing.
 #
@@ -1146,10 +1176,10 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "what compose resolves (names only), then exit."
     )
     print_modes.add_argument(
-        "--print-tunnel-network",
+        "--print-recreated-networks",
         action="store_true",
-        help="Read `docker compose config --format json` on stdin, print the name of the network the portal "
-        "attaches tunnels to, and exit."
+        help="Ask compose to plan `up -d --build` in --project-dir (`--dry-run`), print, one per line, the networks "
+        "it would remove and recreate, and exit."
     )
     parser.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON")
     parser.add_argument(
@@ -1239,13 +1269,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(name)
         return 0
 
-    if args.print_tunnel_network:
+    if args.print_recreated_networks:
         try:
-            network = resolve_tunnel_network(_stdin_compose_config("--print-tunnel-network"))
+            networks = recreated_networks(run_command, args.project_dir)
         except CollectError as exc:
             print(f"verify-deploy: {exc}", file=sys.stderr)
             return 2
-        print(network)
+        for network in networks:
+            print(network)
         return 0
 
     if args.expected_tunnels_from is not None and not args.tunnels:

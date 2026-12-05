@@ -65,21 +65,6 @@ if [[ "$1" == "version" ]]; then
     printf '%s\n' "${FAKE_DOCKER_ENGINE_VERSION-29.1.3}"
     exit 0
 fi
-if [[ "$1 ${2:-}" == "network ls" ]]; then
-    printf '%s\n' ${FAKE_NETWORKS-bridge host none shadowsocks}
-    exit 0
-fi
-if [[ "$1 ${2:-}" == "network inspect" && "$*" == *EnableIPv6* ]]; then
-    printf '%s\n' "${FAKE_NETWORK_IPV6-true}"
-    exit 0
-fi
-if [[ "$1 ${2:-} ${3:-} ${4:-}" == "compose config --format json" ]]; then
-    if [[ -n "${FAKE_DOCKER_FAIL:-}" && "$*" == *"$FAKE_DOCKER_FAIL"* ]]; then
-        exit 1
-    fi
-    echo '{"name": "interpolated-config"}'
-    exit 0
-fi
 if [[ "$1 ${2:-} ${3:-}" == "compose config --services" ]]; then
     printf '%s\n' ${FAKE_COMPOSE_SERVICES:-nginx portal docker-proxy}
     exit 0
@@ -129,10 +114,11 @@ if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-shell-overrides" ]]; then
     printf '%s\n' ${FAKE_SHELL_OVERRIDES:-}
     exit "${FAKE_SHELL_OVERRIDES_RC:-0}"
 fi
-if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-tunnel-network" ]]; then
-    printf 'tunnel-network-stdin|%s|%s\n' "$PWD" "$(tr '\n' ' ')" >> "$DEPLOY_TEST_LOG"
-    printf '%s\n' "${FAKE_TUNNEL_NETWORK-shadowsocks}"
-    exit "${FAKE_TUNNEL_NETWORK_RC:-0}"
+if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-recreated-networks" ]]; then
+    if [[ -n "${FAKE_RECREATED_NETWORKS:-}" ]]; then
+        printf '%s\n' ${FAKE_RECREATED_NETWORKS}
+    fi
+    exit "${FAKE_RECREATED_NETWORKS_RC:-0}"
 fi
 if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --tunnels" ]]; then
     printf 'python3-stdin|%s|%s\n' "$PWD" "$(tr '\n' ' ')" >> "$DEPLOY_TEST_LOG"
@@ -275,8 +261,7 @@ def test_help_exits_zero_and_touches_nothing(tmp_path):
     ],
 )
 def test_the_docker_engine_floor_is_27(tmp_path, version, accepted):
-    """compose.yaml creates the tunnel network with IPv6, which an engine before 27.0 cannot do without daemon
-    configuration; it fails at network creation, after the stack has stopped."""
+    """An engine before 27.0 fails at tunnel-network creation, after the stack has stopped."""
     proc, calls = _run(tmp_path, FAKE_DOCKER_ENGINE_VERSION=version)
     if accepted:
         assert proc.returncode == 0, proc.stderr
@@ -514,10 +499,8 @@ def test_a_failed_reconcile_stops_before_verification(tmp_path):
     assert not any(a.startswith("scripts/verify-deploy.py --tunnels") for a in _args_of(calls, "python3"))
 
 
-# Tunnel network without IPv6 ==========================================================================================
-# Recreating it takes the whole stack down (compose cannot while the reconciler's ss-* containers hold it), so it is a
-# one-time hand step; deploy.sh only refuses, before it has built or stopped anything.
-IPV4_ONLY = {"FAKE_NETWORK_IPV6": "false"}
+# Networks compose would recreate ======================================================================================
+RECREATES = {"FAKE_RECREATED_NETWORKS": "shadowsocks"}
 
 
 def _built_or_stopped(calls) -> list[str]:
@@ -530,61 +513,34 @@ def _built_or_stopped(calls) -> list[str]:
     ]
 
 
-def test_an_ipv4_only_tunnel_network_is_refused_before_anything_is_built_or_stopped(tmp_path):
-    proc, calls = _run(tmp_path, **IPV4_ONLY)
+def test_a_deploy_that_recreates_a_network_is_refused_before_anything_is_built_or_stopped(tmp_path):
+    proc, calls = _run(tmp_path, **RECREATES)
     assert proc.returncode != 0
     assert "aborted at line" not in proc.stderr, "a refusal with its own message, not the ERR trap"
     assert _built_or_stopped(calls) == []
 
 
-def test_the_refusal_says_what_recreating_the_network_takes_down_and_where_the_steps_are(tmp_path):
-    proc, _calls = _run(tmp_path, **IPV4_ONLY)
-    assert "shadowsocks" in proc.stderr and "IPv6" in proc.stderr
+def test_the_refusal_names_the_networks_what_goes_down_and_where_the_steps_are(tmp_path):
+    proc, _calls = _run(tmp_path, FAKE_RECREATED_NETWORKS="shadowsocks mta-submit")
+    assert "shadowsocks" in proc.stderr and "mta-submit" in proc.stderr
     assert "every tunnel" in proc.stderr and "portal" in proc.stderr
-    assert "docs/operations/index.md" in proc.stderr
+    assert '"Recreating a network" in docs/operations/index.md' in proc.stderr
 
 
-def test_an_ipv6_tunnel_network_deploys(tmp_path):
-    proc, calls = _run(tmp_path, FAKE_NETWORK_IPV6="true")
+def test_a_deploy_that_recreates_no_network_runs_after_asking_before_any_build(tmp_path):
+    proc, calls = _run(tmp_path)
     assert proc.returncode == 0, proc.stderr
-    assert "network inspect --format {{.EnableIPv6}} shadowsocks" in _args_of(calls, "docker")
     assert "Deploy complete" in proc.stdout
-
-
-@pytest.mark.parametrize("networks", ["bridge host none", "bridge shadowsocks-old my-shadowsocks"])
-def test_a_missing_tunnel_network_is_left_for_compose_to_create(tmp_path, networks):
-    """Names match exactly: `network ls --filter name=` matches substrings."""
-    proc, calls = _run(tmp_path, FAKE_NETWORKS=networks, **IPV4_ONLY)
-    assert proc.returncode == 0, proc.stderr
-    assert not any(a.startswith("network inspect") for a in _args_of(calls, "docker"))
-    assert "Deploy complete" in proc.stdout
-
-
-def test_the_network_name_comes_from_the_interpolated_compose_config(tmp_path):
-    """SHADOWSOCKS_NETWORK renames it; compose resolves it from the shell and .env, before any image exists."""
-    proc, calls = _run(tmp_path, FAKE_TUNNEL_NETWORK="ss-net", FAKE_NETWORKS="bridge shadowsocks ss-net", **IPV4_ONLY)
-    assert proc.returncode != 0
-    assert "ss-net" in proc.stderr
-    assert _args_of(calls, "tunnel-network-stdin") == ['{"name": "interpolated-config"} ']
-    inspects = [a for a in _args_of(calls, "docker") if a.startswith("network inspect")]
-    assert inspects == ["network inspect --format {{.EnableIPv6}} ss-net"]
-
-
-def test_the_network_check_runs_before_any_build(tmp_path):
-    _proc, calls = _run(tmp_path)
     all_calls = [(name, args) for name, _cwd, args in calls]
-    inspect = next(i for i, (n, a) in enumerate(all_calls) if n == "docker" and a.startswith("network inspect"))
+    asked = all_calls.index(("python3", "scripts/verify-deploy.py --print-recreated-networks"))
     first_build = next(i for i, (n, a) in enumerate(all_calls) if n == "docker" and "build" in a)
-    assert inspect < first_build
+    assert asked < first_build
 
 
-@pytest.mark.parametrize(
-    "failure", [{"FAKE_DOCKER_FAIL": "compose config --format json"}, {"FAKE_TUNNEL_NETWORK_RC": "2"}]
-)
-def test_an_unresolvable_network_name_stops_the_deploy_before_anything_is_built(tmp_path, failure):
-    proc, calls = _run(tmp_path, **failure)
+def test_an_unreadable_plan_stops_the_deploy_before_anything_is_built(tmp_path):
+    proc, calls = _run(tmp_path, FAKE_RECREATED_NETWORKS_RC="2")
     assert proc.returncode != 0
-    assert "tunnel network" in proc.stderr
+    assert "compose's plan" in proc.stderr and "aborted at line" not in proc.stderr
     assert _built_or_stopped(calls) == []
 
 
@@ -621,13 +577,13 @@ def test_warns_by_name_when_the_shell_exports_a_variable_compose_passes_through(
     assert warned_at < next(i for i, a in enumerate(tools) if a.startswith("compose build"))
 
 
-def test_the_override_warning_comes_before_the_tunnel_network_refusal(tmp_path):
+def test_the_override_warning_comes_before_the_network_refusal(tmp_path):
     """An exported SHADOWSOCKS_NETWORK changes which network the refusal names; the operator needs to see why."""
-    proc, _calls = _run(tmp_path, FAKE_SHELL_OVERRIDES="SHADOWSOCKS_NETWORK", **IPV4_ONLY)
+    proc, _calls = _run(tmp_path, FAKE_SHELL_OVERRIDES="SHADOWSOCKS_NETWORK", **RECREATES)
     assert proc.returncode != 0
     warned = proc.stderr.find("exported in this shell, overriding .env or its default: SHADOWSOCKS_NETWORK")
     assert warned != -1, proc.stderr
-    assert warned < proc.stderr.index("created without IPv6")
+    assert warned < proc.stderr.index("would recreate")
 
 
 def test_no_override_warning_when_the_shell_exports_nothing_compose_passes_through(tmp_path):

@@ -170,7 +170,7 @@ check_revision() {
 }
 
 # compose.yaml creates the tunnel network with IPv6. An engine before 27.0 cannot without daemon configuration and fails
-# at network creation, after `compose up` has stopped the stack. Refuse before anything is built or stopped.
+# at network creation, after `compose up` has stopped the stack.
 readonly MIN_DOCKER_ENGINE_MAJOR=27
 
 check_docker_engine() {
@@ -186,40 +186,20 @@ check_docker_engine() {
     fi
 }
 
-# compose.yaml creates the tunnel network with IPv6. A network an older deploy created without it must be recreated,
-# which compose cannot do while the reconciler's ss-* containers are attached: `compose up` stops nginx, then fails.
-# Recreating it takes the portal and every tunnel down, so it is a one-time hand step; refuse before anything is built
-# or stopped.
-check_tunnel_network() {
-    local network networks ipv6
-    # The interpolated config, not the portal image: nothing is built yet. verify-deploy.py reads the JSON.
-    if ! network="$(docker compose config --format json | python3 scripts/verify-deploy.py --print-tunnel-network)"; then
-        die "could not resolve the tunnel network's name (see above)"
+# Compose recreates a network whose definition changed. It stops the stack first, and fails if anything outside the
+# stack is attached, such as the reconciler's ss-* containers. Whether one is attached can change at any moment, so any
+# recreate is refused: doing it by hand takes the portal and every tunnel down.
+check_network_recreates() {
+    local networks
+    if ! networks="$(python3 scripts/verify-deploy.py --print-recreated-networks)"; then
+        die "could not read compose's plan for this deploy (see above)"
     fi
-    network="${network%$'\r'}"
-
-    networks="$(docker network ls --format '{{.Name}}')"
-    # shellcheck disable=SC2310  # has_line runs no command that can fail
-    if ! has_line "$networks" "$network"; then
-        return 0
-    fi
-    ipv6="$(docker network inspect --format '{{.EnableIPv6}}' "$network")"
-    if [[ "${ipv6%$'\r'}" == true ]]; then
+    networks="${networks//$'\r'/}"
+    if [[ -z "$networks" ]]; then
         return 0
     fi
 
-    die "the tunnel network ${network} was created without IPv6 and must be recreated with it once. That takes the portal and every tunnel down: follow \"Recreating the tunnel network with IPv6\" in docs/operations/index.md, then run scripts/deploy.sh again"
-}
-
-# Exact match: `docker network ls --filter name=` matches substrings.
-has_line() {
-    local lines="$1" wanted="$2" line
-    while IFS= read -r line; do
-        if [[ "${line%$'\r'}" == "$wanted" ]]; then
-            return 0
-        fi
-    done <<<"$lines"
-    return 1
+    die "this deploy would recreate the network ${networks//$'\n'/, }. That takes the portal and every tunnel down: follow \"Recreating a network\" in docs/operations/index.md, then run scripts/deploy.sh again"
 }
 
 # Refuse before the image builds: a missing .env or SECRET_KEY fails `config` via the portal's `${SECRET_KEY:?}`.
@@ -466,9 +446,9 @@ main() {
     check_revision
     check_docker_engine
     check_compose_config
-    # Before the network check: an exported SHADOWSOCKS_NETWORK changes which network it inspects.
+    # Before the network check: an exported SHADOWSOCKS_NETWORK changes which network it names.
     warn_shell_overrides
-    check_tunnel_network
+    check_network_recreates
     print_preflight
     resolve_git_revision
     build_shadowsocks_image

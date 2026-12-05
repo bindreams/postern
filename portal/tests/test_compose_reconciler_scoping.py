@@ -182,3 +182,51 @@ def test_e2e_mta_overlay_merge_agrees_on_the_shadowsocks_network(overlay_relpath
         f"{overlay_relpath} project (nginx is on {sorted(n for n in nginx_net_names if n)}); nginx could not "
         "reach any ss-* container"
     )
+
+
+# Tunnel network shape =================================================================================================
+_PRODUCTION_STACKS = [
+    ["compose.yaml"],
+    ["compose.yaml", "compose.cert.yaml"],
+    ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml"],
+    ["compose.yaml", "compose.edge.yaml"],
+]
+_E2E_STACKS = [
+    ["portal/tests/e2e/e2e.compose.yaml"],
+    ["portal/tests/e2e/e2e-edge.compose.yaml"],
+    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta.compose.yaml"],
+    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta-real.compose.yaml"],
+]
+_E2E_STACK_ENV = {
+    **_E2E_MTA_REAL_ENV,
+    "POSTERN_E2E_EDGE_CLIENT_CA_DIR": "/nonexistent-for-config-resolution-only",
+}
+
+
+def _tunnel_network_shape(config: dict) -> dict:
+    """The resolved definition of the network the portal creates tunnels on, minus its name."""
+    tunnel_net = config["services"]["portal"]["environment"]["SHADOWSOCKS_NETWORK"]
+    matches = [net for net in (config.get("networks") or {}).values() if net.get("name") == tunnel_net]
+    assert len(matches) == 1, f"expected one network named {tunnel_net!r}, found {len(matches)}"
+    return {key: value for key, value in matches[0].items() if key != "name"}
+
+
+@pytest.mark.compose_cli
+def test_e2e_tunnel_networks_are_shaped_like_production(tmp_path: Path):
+    """The e2e suites prove tunnel behaviour (an IPv6 route, for one) on their own copy of the shadowsocks network.
+    That proof holds for production only while every copy resolves to the same definition as every production stack.
+    """
+    shapes = {}
+    production = [name for files in _PRODUCTION_STACKS for name in files]
+    project = compose_project(tmp_path, dict.fromkeys(production), {"SECRET_KEY": "x", "DOMAIN": "postern.test"})
+    for files in _PRODUCTION_STACKS:
+        config = resolve_compose(project, files, {"COMPOSE_PROFILES": "with-mta,with-cert-renewal,with-edge"})
+        shapes["+".join(files)] = _tunnel_network_shape(config)
+    for files in _E2E_STACKS:
+        compose_args = [arg for name in files for arg in ("-f", name)] + ["-p", "postern-e2e-shape"]
+        config = run_compose_config(compose_args, REPO_ROOT, dict(os.environ, **_E2E_STACK_ENV))
+        shapes["+".join(files)] = _tunnel_network_shape(config)
+
+    expected = shapes["compose.yaml"]
+    differing = {stack: shape for stack, shape in shapes.items() if shape != expected}
+    assert not differing, f"compose.yaml's tunnel network is {expected!r}; these stacks differ: {differing!r}"

@@ -211,6 +211,7 @@ networks:
   e2e-shadowsocks:
     name: e2e-shadowsocks
     driver: bridge
+    enable_ipv6: true
 
 volumes:
   postern-e2e-data:

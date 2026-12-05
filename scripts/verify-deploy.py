@@ -627,10 +627,30 @@ def _parse_network_ipv6(stdout: str, name: str) -> bool:
     record = records[0]
     if not isinstance(record, dict):
         raise CollectError(f"{label} record is not an object: {record!r:.200}")
+    # The daemon also matches `name` against network ID prefixes.
+    if record.get("Name") != name:
+        raise CollectError(f"{label} returned another network: {record.get('Name')!r:.200}")
     enable_ipv6 = record.get("EnableIPv6")
     if not isinstance(enable_ipv6, bool):
         raise CollectError(f"{label} record has no boolean 'EnableIPv6': {enable_ipv6!r:.200}")
     return enable_ipv6
+
+
+def network_ipv6(run: Runner, name: str) -> bool | None:
+    """Whether the network `name` has IPv6, or None when the daemon has no such network. Raises CollectError."""
+    result = run(["docker", "network", "inspect", name], None)
+    if result.returncode == 0:
+        return _parse_network_ipv6(result.stdout, name)
+    # The daemon's not-found error (libnetwork.ErrNoSuchNetwork); anything else is no answer.
+    if f"network {name} not found" in result.stderr:
+        return None
+    raise CollectError(f"docker network inspect {name} failed: {result.stderr.strip()}")
+
+
+def tunnel_network_without_ipv6(run: Runner, project_dir: Path) -> str:
+    """The tunnel network's name when it exists without IPv6, else "". Raises CollectError."""
+    network = resolve_tunnel_network(validate_compose_config(_compose_resolved(run, project_dir)))
+    return network if network_ipv6(run, network) is False else ""
 
 
 def _inspect(run: Runner, names: Sequence[str]) -> tuple[ContainerState, ...]:
@@ -764,11 +784,7 @@ def collect(run: Runner, project_dir: Path, ss_image_flag: str = "", *, tunnels:
             continue
         tag_ids[ref], tag_revisions[ref] = _parse_image(result.stdout, ref)
 
-    # A failed inspect reads as "no such network", as a failed image inspect reads as "no such tag".
-    network_result = run(["docker", "network", "inspect", tunnel_network], None)
-    tunnel_network_ipv6 = (
-        _parse_network_ipv6(network_result.stdout, tunnel_network) if network_result.returncode == 0 else None
-    )
+    tunnel_network_ipv6 = network_ipv6(run, tunnel_network)
 
     if tunnels:
         instance_id = resolve_instance_id(config, project)
@@ -821,7 +837,7 @@ def plan_recreated_networks(plan: str) -> list[str]:
             networks.add(name)
     if not events:
         raise CollectError(
-            "docker compose up --dry-run printed no plan events (Postern needs Docker Compose 2.29 or newer); "
+            "docker compose up --dry-run printed no plan events (Postern needs Docker Compose 2.31 or newer); "
             f"it printed: {plan.strip() or 'nothing'}"
         )
     return sorted(networks)
@@ -857,6 +873,8 @@ def recreated_networks(run: Runner, project_dir: Path) -> list[str]:
 # docs/operations/index.md's runbook calls out avoiding.
 _EXPORT = 'GIT_REVISION="$(scripts/verify-deploy.py --print-revision)" && export GIT_REVISION'
 _UP = f"{_EXPORT} && docker compose up -d --build"
+# Builds while the old stack still serves; the outage runs from `down` to the end of `up`.
+_RECREATE_NETWORKS = f"{_EXPORT} && docker compose build && docker compose down && docker compose up -d"
 
 
 def _ss_build(ref: str) -> str:
@@ -1109,16 +1127,18 @@ def evaluate(
             )
 
     # Tunnel network ---------------------------------------------------------------------------------------------------
-    # Compose keeps a network whatever its definition asks when it has no definition hash or Compose predates 2.31, so
-    # the deploy's plan check cannot see an IPv4-only one.
+    # Compose keeps a network with no definition hash whatever its definition asks. deploy.sh refuses one without IPv6;
+    # this row catches a deploy by hand.
     network_label = "tunnel network: IPv6"
     if obs.tunnel_network_ipv6 is None:
         checks.append(Check(network_label, "fail", f"network {obs.tunnel_network} does not exist", _UP))
     elif not obs.tunnel_network_ipv6:
         checks.append(
             Check(
-                network_label, "fail", f"network {obs.tunnel_network} has no IPv6, so tunnels cannot reach IPv6 "
-                "destinations", 'recreate it: follow "Recreating a network" in docs/operations/index.md'
+                network_label, "fail",
+                f"network {obs.tunnel_network} has no IPv6, so tunnels cannot reach IPv6 destinations. Recreating it "
+                'takes the portal and every tunnel down (docs/operations/index.md, "Recreating a network")',
+                _RECREATE_NETWORKS
             )
         )
     else:
@@ -1263,6 +1283,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Ask compose to plan `up -d --build` in --project-dir (`--dry-run`), print, one per line, the networks "
         "it would remove and recreate, and exit."
     )
+    print_modes.add_argument(
+        "--print-tunnel-network-without-ipv6",
+        action="store_true",
+        help="Print the name of the portal's tunnel network in --project-dir's compose config if it exists without "
+        "IPv6, and exit."
+    )
     parser.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON")
     parser.add_argument(
         "--project-dir",
@@ -1358,6 +1384,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"verify-deploy: {exc}", file=sys.stderr)
             return 2
         for network in networks:
+            print(network)
+        return 0
+
+    if args.print_tunnel_network_without_ipv6:
+        try:
+            network = tunnel_network_without_ipv6(run_command, args.project_dir)
+        except CollectError as exc:
+            print(f"verify-deploy: {exc}", file=sys.stderr)
+            return 2
+        if network:
             print(network)
         return 0
 

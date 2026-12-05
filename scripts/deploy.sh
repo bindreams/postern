@@ -188,8 +188,8 @@ check_docker_engine() {
 
 # Compose recreates a network whose definition changed. It stops the stack first, and fails if anything outside the
 # stack is attached, such as the reconciler's ss-* containers. Whether one is attached can change at any moment, so any
-# recreate is refused: doing it by hand takes the portal and every tunnel down. A tunnel network Compose keeps despite
-# its definition (one with no definition hash) shows no recreate here; run_verification's gate fails it.
+# recreate is refused: doing it by hand takes the portal and every tunnel down. A network with no definition hash is
+# kept whatever its definition asks and shows no recreate here; check_tunnel_network_ipv6 covers the tunnel network.
 check_network_recreates() {
     local networks
     if ! networks="$(python3 scripts/verify-deploy.py --print-recreated-networks)"; then
@@ -201,6 +201,21 @@ check_network_recreates() {
     fi
 
     die "this deploy would recreate the network ${networks//$'\n'/, }. That takes the portal and every tunnel down: follow \"Recreating a network\" in docs/operations/index.md, then run scripts/deploy.sh again"
+}
+
+# compose.yaml asks for IPv6 on the tunnel network, but Compose keeps an existing network with no definition hash as it
+# is. An absent network is fine: `compose up` creates it as defined.
+check_tunnel_network_ipv6() {
+    local network
+    if ! network="$(python3 scripts/verify-deploy.py --print-tunnel-network-without-ipv6)"; then
+        die "could not check the tunnel network (see above)"
+    fi
+    network="${network//$'\r'/}"
+    if [[ -z "$network" ]]; then
+        return 0
+    fi
+
+    die "the tunnel network ${network} has no IPv6, so tunnels cannot reach IPv6 destinations. Recreating it takes the portal and every tunnel down: follow \"Recreating a network\" in docs/operations/index.md, then run scripts/deploy.sh again"
 }
 
 # Refuse before the image builds: a missing .env or SECRET_KEY fails `config` via the portal's `${SECRET_KEY:?}`.
@@ -436,7 +451,7 @@ run_verification() {
         # cause was a squatting legacy container the reconciler keeps backing off from.
         warn "the set of enabled connections changed since this deploy read it. That change may post-date the gate's own container listing, so a tunnel row above may still be a genuine non-convergence: check \`docker compose logs portal\` as well as re-running scripts/deploy.sh or ${runnable}"
     fi
-    die "deploy verification failed -- the running stack is not provably on the images just built (see the checks above)"
+    die "deploy verification failed -- see the failed checks above"
 }
 
 # Main =================================================================================================================
@@ -447,8 +462,9 @@ main() {
     check_revision
     check_docker_engine
     check_compose_config
-    # Before the network check: an exported SHADOWSOCKS_NETWORK changes which network it names.
+    # Before the network checks: an exported SHADOWSOCKS_NETWORK changes which network they name.
     warn_shell_overrides
+    check_tunnel_network_ipv6
     check_network_recreates
     print_preflight
     resolve_git_revision

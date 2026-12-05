@@ -128,11 +128,11 @@ Compose recreates a network whose definition changed, as the tunnel network's di
 stack first, then fails if anything outside the stack is attached to the network, such as tunnel containers, and leaves
 the stack stopped. So `deploy.sh` asks Compose for its plan (`docker compose up -d --build --dry-run`) and refuses,
 before it builds or stops anything, when the plan recreates a network. Compose keeps a network whatever its new
-definition asks when an older Compose created it without a definition hash, or when Compose is older than 2.31, so the
-plan shows nothing for it; `verify-deploy.py` then fails the deploy when that network is the tunnel network and has no
-IPv6. Recreate it by hand. The refused or failed run has already fetched and checked this checkout, so build the images
-next, while the old stack still serves; `deploy.sh` then rebuilds them from cache. The portal and every tunnel are down
-from `docker compose down` until `deploy.sh` finishes:
+definition asks when an older Compose created it without a definition hash, so the plan shows nothing for it;
+`deploy.sh` also refuses, at the same point, when the tunnel network exists without IPv6, and `verify-deploy.py` fails a
+deploy that leaves it so. Recreate it by hand. The refused or failed run has already fetched and checked this checkout,
+so build the images next, while the old stack still serves; `deploy.sh` then rebuilds them from cache. The portal and
+every tunnel are down from `docker compose down` until `deploy.sh` finishes:
 
 ```bash
 # Build everything deploy.sh builds, as it builds it. Use your SHADOWSOCKS_IMAGE in place of local/shadowsocks-server.
@@ -143,7 +143,7 @@ docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REV
 
 # The outage starts here. Use each network deploy.sh or verify-deploy.py named in place of `shadowsocks`.
 docker compose down
-docker network inspect shadowsocks  # must fail: No such network
+docker network inspect shadowsocks  # must fail: network shadowsocks not found
 scripts/deploy.sh --no-fetch  # the first run already fetched
 ```
 
@@ -168,9 +168,10 @@ export GIT_REVISION
 # the reconciler spawns it at runtime.
 docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t local/shadowsocks-server .
 
-# A network Compose would recreate must be recreated by hand first: see "Recreating a
-# network" above.
+# A network Compose would recreate, or a tunnel network without IPv6, must be recreated
+# by hand first: see "Recreating a network" above.
 docker compose up -d --build --dry-run  # must print no "Network ... Removing" or "Network ... Removed" line
+scripts/verify-deploy.py --print-tunnel-network-without-ipv6  # must print nothing
 
 # Rebuild and restart the rest of the stack
 docker compose up -d --build

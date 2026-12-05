@@ -114,6 +114,12 @@ if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-shell-overrides" ]]; then
     printf '%s\n' ${FAKE_SHELL_OVERRIDES:-}
     exit "${FAKE_SHELL_OVERRIDES_RC:-0}"
 fi
+if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-tunnel-network-without-ipv6" ]]; then
+    if [[ -n "${FAKE_IPV4_TUNNEL_NETWORK:-}" ]]; then
+        printf '%s\n' "$FAKE_IPV4_TUNNEL_NETWORK"
+    fi
+    exit "${FAKE_IPV4_TUNNEL_NETWORK_RC:-0}"
+fi
 if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-recreated-networks" ]]; then
     if [[ -n "${FAKE_RECREATED_NETWORKS:-}" ]]; then
         printf '%s\n' ${FAKE_RECREATED_NETWORKS}
@@ -544,6 +550,48 @@ def test_an_unreadable_plan_stops_the_deploy_before_anything_is_built(tmp_path):
     assert _built_or_stopped(calls) == []
 
 
+# A tunnel network Compose keeps without IPv6 --------------------------------------------------------------------------
+IPV4_NETWORK = {"FAKE_IPV4_TUNNEL_NETWORK": "shadowsocks"}
+
+
+def test_a_tunnel_network_without_ipv6_is_refused_before_anything_is_built_or_stopped(tmp_path):
+    proc, calls = _run(tmp_path, **IPV4_NETWORK)
+    assert proc.returncode != 0
+    assert "aborted at line" not in proc.stderr, "a refusal with its own message, not the ERR trap"
+    assert _built_or_stopped(calls) == []
+
+
+def test_the_ipv6_refusal_names_the_network_what_goes_down_and_where_the_steps_are(tmp_path):
+    proc, _calls = _run(tmp_path, **IPV4_NETWORK)
+    assert "tunnel network shadowsocks has no IPv6" in proc.stderr
+    assert "every tunnel" in proc.stderr and "portal" in proc.stderr
+    assert '"Recreating a network" in docs/operations/index.md' in proc.stderr
+
+
+def test_the_tunnel_network_is_checked_before_any_build(tmp_path):
+    proc, calls = _run(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    all_calls = [(name, args) for name, _cwd, args in calls]
+    asked = all_calls.index(("python3", "scripts/verify-deploy.py --print-tunnel-network-without-ipv6"))
+    first_build = next(i for i, (n, a) in enumerate(all_calls) if n == "docker" and "build" in a)
+    assert asked < first_build
+
+
+def test_an_unreadable_tunnel_network_stops_the_deploy_before_anything_is_built(tmp_path):
+    proc, calls = _run(tmp_path, FAKE_IPV4_TUNNEL_NETWORK_RC="2")
+    assert proc.returncode != 0
+    assert "tunnel network" in proc.stderr and "aborted at line" not in proc.stderr
+    assert _built_or_stopped(calls) == []
+
+
+def test_the_override_warning_comes_before_the_ipv6_refusal(tmp_path):
+    proc, _calls = _run(tmp_path, FAKE_SHELL_OVERRIDES="SHADOWSOCKS_NETWORK", **IPV4_NETWORK)
+    assert proc.returncode != 0
+    warned = proc.stderr.find("exported in this shell, overriding .env or its default: SHADOWSOCKS_NETWORK")
+    assert warned != -1, proc.stderr
+    assert warned < proc.stderr.index("has no IPv6")
+
+
 # Operator notices =====================================================================================================
 def test_warns_that_every_tunnel_drops(tmp_path):
     proc, _calls = _run(tmp_path)
@@ -636,6 +684,8 @@ def test_a_stale_deploy_fails_the_script(tmp_path):
     proc, _calls = _run(tmp_path, FAKE_VERIFY_RC="1")
     assert proc.returncode != 0
     assert "Deploy complete" not in proc.stdout
+    # Any row can fail the gate, not only an image row.
+    assert proc.stderr.endswith("deploy.sh: deploy verification failed -- see the failed checks above\n")
 
 
 def test_a_verifier_that_could_not_run_is_reported_distinctly_from_a_stale_deploy(tmp_path):

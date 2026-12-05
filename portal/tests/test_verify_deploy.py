@@ -1019,17 +1019,80 @@ def test_collect_reads_whether_the_tunnel_network_has_ipv6(enable_ipv6):
 
 
 def test_collect_records_a_missing_tunnel_network_as_none():
-    obs = _collect(FakeRunner(network_out=vd.Completed(1, "", "Error response from daemon: network ss not found")))
+    obs = _collect(
+        FakeRunner(network_out=vd.Completed(1, "[]\n", "Error response from daemon: network ss not found\n"))
+    )
     assert obs.tunnel_network_ipv6 is None
 
 
 @pytest.mark.parametrize(
+    "stderr",
+    [
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        "Error response from daemon: network ss is ambiguous (2 matches found on name)",
+        "Error response from daemon: network ss-other not found",
+    ],
+    ids=["no daemon", "ambiguous", "another network not found"],
+)
+def test_collect_raises_when_the_tunnel_network_inspect_fails_for_another_reason(stderr):
+    """Only the daemon's "not found" for this network means it is absent; any other failure is no answer."""
+    with pytest.raises(vd.CollectError, match="docker network inspect ss"):
+        _collect(FakeRunner(network_out=vd.Completed(1, "[]\n", stderr)))
+
+
+# deploy.sh's pre-flight: `--print-tunnel-network-without-ipv6`.
+@pytest.mark.parametrize(
+    "network_out, printed",
+    [
+        (_ok(_network_record(False)), "ss\n"),
+        (_ok(_network_record(True)), ""),
+        (vd.Completed(1, "[]\n", "Error response from daemon: network ss not found\n"), ""),
+    ],
+    ids=["ipv4", "ipv6", "absent"],
+)
+def test_print_tunnel_network_without_ipv6(tmp_path, monkeypatch, capsys, network_out, printed):
+    runner = FakeRunner(network_out=network_out)
+    monkeypatch.setattr(vd, "run_command", runner)
+    assert vd.main(["--print-tunnel-network-without-ipv6", "--project-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == printed
+    assert [argv for argv, _ in runner.calls] == [
+        ["docker", "compose", "config", "--format", "json"],
+        ["docker", "network", "inspect", "ss"],
+    ]
+    assert runner.calls[0][1] == tmp_path
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        FakeRunner(network_out=vd.Completed(1, "[]\n", "Cannot connect to the Docker daemon")),
+        FakeRunner(network_out=_ok(json.dumps([{"Name": "ss-other", "EnableIPv6": False}]))),
+        FakeRunner(config_out=_portal_config({"SHADOWSOCKS_NETWORK": ""})),
+        FakeRunner(config_out=vd.Completed(1, "", "no configuration file provided")),
+    ],
+    ids=["inspect failed", "another network", "no tunnel network", "compose config failed"],
+)
+def test_print_tunnel_network_without_ipv6_exits_two_without_an_answer(tmp_path, monkeypatch, capsys, runner):
+    monkeypatch.setattr(vd, "run_command", runner)
+    assert vd.main(["--print-tunnel-network-without-ipv6", "--project-dir", str(tmp_path)]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.startswith("verify-deploy: ")
+
+
+@pytest.mark.parametrize(
     "stdout",
-    ["not json", "{}", "[]",
-     json.dumps([{}, {}]), "[5]",
-     json.dumps([{"Name": "ss"}]),
-     _network_record("true")],
-    ids=["unparseable", "not an array", "no record", "two records", "not an object", "no flag", "flag is a string"],
+    [
+        "not json", "{}", "[]",
+        json.dumps([{}, {}]), "[5]",
+        json.dumps([{"Name": "ss"}]),
+        _network_record("true"),
+        json.dumps([{"Name": "ss-other", "EnableIPv6": True}])
+    ],
+    ids=[
+        "unparseable", "not an array", "no record", "two records", "not an object", "no flag", "flag is a string",
+        "another network"
+    ],
 )
 def test_collect_raises_on_a_network_record_of_an_unexpected_shape(stdout):
     with pytest.raises(vd.CollectError, match="docker network inspect ss"):
@@ -1554,21 +1617,24 @@ def test_the_plan_names_the_networks_compose_would_recreate(
 @pytest.mark.compose_daemon
 @pytest.mark.timeout(_DAEMON_TEST_TIMEOUT)
 @pytest.mark.parametrize("hashless_ipv4, status", [(True, "fail"), (False, "ok")], ids=["hash-less ipv4", "ipv6"])
-def test_the_gate_fails_a_tunnel_network_the_plan_keeps_without_ipv6(
+def test_a_tunnel_network_the_plan_keeps_without_ipv6_is_refused_before_and_failed_after_the_deploy(
     tmp_path, capsys, scratch_project, hashless_ipv4, status
 ):
     """Compose keeps a network with no config-hash label whatever its definition asks (an older Compose wrote none), so
-    the plan cannot flag it and the deploy leaves it without IPv6. The post-deploy gate catches it."""
+    the plan cannot flag it. deploy.sh's pre-flight names it, and the post-deploy gate fails it."""
     name = scratch_project
     _plan_project(tmp_path, name, "ipv6")
     if hashless_ipv4:
         labels = [f"--label=com.docker.compose.project={name}", "--label=com.docker.compose.network=tunnels"]
-        subprocess.run(["docker", "network", "create", *labels, f"{name}-tunnels"],
+        subprocess.run(["docker", "network", "create", "--ipv6=false", *labels, f"{name}-tunnels"],
                        check=True,
                        capture_output=True,
                        timeout=20)
     assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
     assert capsys.readouterr().out == ""
+    # Absent (the ipv6 case, before `up`) is fine: Compose creates it as defined.
+    assert vd.main(["--print-tunnel-network-without-ipv6", "--project-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == (f"{name}-tunnels\n" if hashless_ipv4 else "")
 
     _compose(tmp_path, "up", "--no-start", "--build")
     vd.main(["--project-dir", str(tmp_path), "--expected-revision", HEAD, "--json"])
@@ -1659,12 +1725,16 @@ def test_a_tunnel_network_with_ipv6_passes():
     assert (check.status, check.detail) == ("ok", "ss")
 
 
-def test_a_tunnel_network_without_ipv6_fails_and_points_at_the_recreate_procedure():
+def test_a_tunnel_network_without_ipv6_fails_with_the_recreate_commands():
     report = vd.evaluate(_obs(tunnel_network_ipv6=False), HEAD)
     check = _labels(report)["tunnel network: IPv6"]
     assert check.status == "fail" and report.exit_code == 1
-    assert "ss" in check.detail
-    assert '"Recreating a network" in docs/operations/index.md' in check.fix
+    assert "ss" in check.detail and '"Recreating a network"' in check.detail
+    # Builds while the old stack serves, then recreates the network with the stack.
+    assert check.fix == (
+        'GIT_REVISION="$(scripts/verify-deploy.py --print-revision)" && export GIT_REVISION && docker compose build '
+        "&& docker compose down && docker compose up -d"
+    )
 
 
 def test_a_missing_tunnel_network_fails():

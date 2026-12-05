@@ -35,9 +35,6 @@ HEALTHCHECK, when one is defined) must not be `unhealthy`. This is
 point-in-time, not polled: `starting` (the status right after `up -d`, before
 the first probe has run) passes, `unhealthy` fails.
 
-And the network the portal attaches tunnels to must have IPv6: Compose can keep an
-older one without it in place of the definition it was given.
-
 Exit codes are three-valued and the distinction matters to callers:
 
   0 -- every check passed.
@@ -56,10 +53,10 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal, NamedTuple, Protocol
+from typing import Literal, NamedTuple
 
 # Types ================================================================================================================
 Status = Literal["ok", "fail", "skip"]
@@ -112,11 +109,7 @@ class Completed(NamedTuple):
     stderr: str
 
 
-class Runner(Protocol):
-    """Runs `argv` in `cwd`. `stdin` is a `subprocess` stdin value; None inherits this process's."""
-
-    def __call__(self, argv: Sequence[str], cwd: Path | None, /, *, stdin: int | None = None) -> Completed:
-        ...
+Runner = Callable[[Sequence[str], "Path | None"], Completed]
 
 
 class CollectError(RuntimeError):
@@ -209,14 +202,12 @@ class Observation:
     tag_revisions: dict[str, str]
     ss_image: str
     ss_containers: tuple[ContainerState, ...]
-    tunnel_network: str
-    tunnel_network_ipv6: bool | None  # None when the network does not exist
 
 
-def run_command(argv: Sequence[str], cwd: Path | None = None, /, *, stdin: int | None = None) -> Completed:
+def run_command(argv: Sequence[str], cwd: Path | None = None) -> Completed:
     try:
         # errors="replace": see the matching comment in git_revision.git().
-        proc = subprocess.run(list(argv), cwd=cwd, stdin=stdin, capture_output=True, text=True, errors="replace")
+        proc = subprocess.run(list(argv), cwd=cwd, capture_output=True, text=True, errors="replace")
     except OSError as exc:
         # A typo'd --project-dir, or `docker` missing from PATH. Same class as
         # RevisionError: a misconfiguration must read as a message, not a stack
@@ -246,14 +237,13 @@ def validate_compose_config(config: object) -> dict:
     """Validate the shape of `docker compose config --format json` once, where it enters, and return it.
 
     Raises CollectError on any field this script reads (`name`, `services`, per-service `image` and
-    `environment`, per-network `name`) that has the wrong type, so later readers may assume the shape.
+    `environment`) that has the wrong type, so later readers may assume the shape.
     """
     if not isinstance(config, dict):
         raise CollectError(f"compose config: expected a JSON object, got {type(config).__name__}")
     name = config.get("name")
     if name is not None and not isinstance(name, str):
         raise CollectError(f"compose config: `name` is {type(name).__name__}, not a string")
-    _validate_networks(config.get("networks"))
     services = config.get("services")
     if services is None:
         return config
@@ -270,19 +260,6 @@ def validate_compose_config(config: object) -> dict:
         if problem:
             raise CollectError(f"compose config: {problem}")
     return config
-
-
-def _validate_networks(networks: object) -> None:
-    if networks is None:
-        return
-    if not isinstance(networks, dict):
-        raise CollectError(f"compose config: `networks` is {type(networks).__name__}, not a mapping")
-    for key, network in networks.items():
-        if not isinstance(network, dict):
-            raise CollectError(f"compose config: network {key!r} is {type(network).__name__}, not a mapping")
-        name = network.get("name")
-        if name is not None and not isinstance(name, str):
-            raise CollectError(f"compose config: networks.{key}.name is {type(name).__name__}, not a string")
 
 
 def service_environment(service: dict | None) -> dict[str, str | None]:
@@ -329,20 +306,6 @@ def resolve_ss_image(config: dict, flag: str) -> str:
     if flag:
         return flag
     return _portal_env(config).get("SHADOWSOCKS_IMAGE") or DEFAULT_SS_IMAGE
-
-
-def resolve_tunnel_network(config: dict) -> str:
-    """The name of the compose network the portal attaches tunnels to: the one whose `name` is the portal's
-    compose-resolved SHADOWSOCKS_NETWORK. Raises CollectError when either is missing or empty: there is no default.
-    """
-    wanted = _portal_env(config).get("SHADOWSOCKS_NETWORK")
-    if not wanted:
-        raise CollectError("compose config: the portal has no SHADOWSOCKS_NETWORK, so the tunnel network is unknown")
-    names = {network.get("name") for network in (config.get("networks") or {}).values()}
-    if wanted not in names:
-        raise CollectError(f"compose config: no network is named {wanted!r}, the portal's tunnel network")
-    _reject_control_chars(wanted, "the tunnel network's name")
-    return wanted
 
 
 # The only instance ids the portal and the docker-proxy accept; stated again here because this script imports nothing
@@ -618,41 +581,6 @@ def _parse_image(stdout: str, ref: str) -> tuple[str, str]:
     return image_id, revision
 
 
-def _parse_network_ipv6(stdout: str, name: str) -> bool:
-    """`EnableIPv6` from `docker network inspect`'s native JSON array (no `--format`) for the one network `name`."""
-    label = f"docker network inspect {name}"
-    records = _parse_json_array(stdout, label)
-    if len(records) != 1:
-        raise CollectError(f"{label} reported {len(records)} network records: {stdout[:200]!r}")
-    record = records[0]
-    if not isinstance(record, dict):
-        raise CollectError(f"{label} record is not an object: {record!r:.200}")
-    # The daemon also matches `name` against network ID prefixes.
-    if record.get("Name") != name:
-        raise CollectError(f"{label} returned another network: {record.get('Name')!r:.200}")
-    enable_ipv6 = record.get("EnableIPv6")
-    if not isinstance(enable_ipv6, bool):
-        raise CollectError(f"{label} record has no boolean 'EnableIPv6': {enable_ipv6!r:.200}")
-    return enable_ipv6
-
-
-def network_ipv6(run: Runner, name: str) -> bool | None:
-    """Whether the network `name` has IPv6, or None when the daemon has no such network. Raises CollectError."""
-    result = run(["docker", "network", "inspect", name], None)
-    if result.returncode == 0:
-        return _parse_network_ipv6(result.stdout, name)
-    # The daemon's not-found error (libnetwork.ErrNoSuchNetwork); anything else is no answer.
-    if f"network {name} not found" in result.stderr:
-        return None
-    raise CollectError(f"docker network inspect {name} failed: {result.stderr.strip()}")
-
-
-def tunnel_network_without_ipv6(run: Runner, project_dir: Path) -> str:
-    """The tunnel network's name when it exists without IPv6, else "". Raises CollectError."""
-    network = resolve_tunnel_network(validate_compose_config(_compose_resolved(run, project_dir)))
-    return network if network_ipv6(run, network) is False else ""
-
-
 def _inspect(run: Runner, names: Sequence[str]) -> tuple[ContainerState, ...]:
     """Inspect every name in one call.
 
@@ -763,7 +691,6 @@ def collect(run: Runner, project_dir: Path, ss_image_flag: str = "", *, tunnels:
         raise CollectError(f"services with no `image:` tag, so identity cannot be checked: {missing_image}")
 
     ss_image = resolve_ss_image(config, ss_image_flag)
-    tunnel_network = resolve_tunnel_network(config)
     services = tuple(
         ServiceSpec(name=name, image=spec.get("image", ""), first_party="build" in spec)
         for name, spec in sorted(config["services"].items())
@@ -784,8 +711,6 @@ def collect(run: Runner, project_dir: Path, ss_image_flag: str = "", *, tunnels:
             continue
         tag_ids[ref], tag_revisions[ref] = _parse_image(result.stdout, ref)
 
-    tunnel_network_ipv6 = network_ipv6(run, tunnel_network)
-
     if tunnels:
         instance_id = resolve_instance_id(config, project)
         ss_containers = _inspect(run, _names(run, MANAGED_FILTER, f"label={INSTANCE_LABEL}={instance_id}"))
@@ -803,53 +728,7 @@ def collect(run: Runner, project_dir: Path, ss_image_flag: str = "", *, tunnels:
         tag_revisions=tag_revisions,
         ss_image=ss_image,
         ss_containers=ss_containers,
-        tunnel_network=tunnel_network,
-        tunnel_network_ipv6=tunnel_network_ipv6,
     )
-
-
-# Networks a deploy would recreate =====================================================================================
-# deploy.sh's `docker compose up -d --build`, planned only. Compose writes the plan to stderr, one JSON event per line.
-# Compose 5 puts the action in `text` (`status` is Working/Done); Compose 2 puts it in `status` and omits `text`.
-PLAN_ARGV = ("docker", "compose", "--progress", "json", "up", "-d", "--build", "--dry-run")
-
-
-def plan_recreated_networks(plan: str) -> list[str]:
-    """The networks a compose `--progress json` plan removes to recreate them, sorted.
-
-    Raises CollectError when the plan holds no events: text compose did not write as events could hide a removal.
-    """
-    networks: set[str] = set()
-    events = 0
-    for line in plan.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue  # compose's own warnings stay plain text
-        if not isinstance(event, dict) or not isinstance(event.get("id"), str):
-            continue
-        actions = {value for value in (event.get("status"), event.get("text")) if isinstance(value, str)}
-        if not actions:
-            continue
-        events += 1
-        kind, _, name = event["id"].partition(" ")
-        if kind == "Network" and actions & {"Removing", "Removed"}:
-            networks.add(name)
-    if not events:
-        raise CollectError(
-            "docker compose up --dry-run printed no plan events (Postern needs Docker Compose 2.31 or newer); "
-            f"it printed: {plan.strip() or 'nothing'}"
-        )
-    return sorted(networks)
-
-
-def recreated_networks(run: Runner, project_dir: Path) -> list[str]:
-    """The networks `docker compose up -d --build` in `project_dir` would remove and recreate. Raises CollectError."""
-    # No stdin: a compose prompt fails instead of waiting on the operator's terminal.
-    result = run(PLAN_ARGV, project_dir, stdin=subprocess.DEVNULL)
-    if result.returncode != 0:
-        raise CollectError(f"docker compose up --dry-run failed: {result.stderr.strip()}")
-    return plan_recreated_networks(result.stderr)
 
 
 # Evaluation ===========================================================================================================
@@ -873,8 +752,6 @@ def recreated_networks(run: Runner, project_dir: Path) -> list[str]:
 # docs/operations/index.md's runbook calls out avoiding.
 _EXPORT = 'GIT_REVISION="$(scripts/verify-deploy.py --print-revision)" && export GIT_REVISION'
 _UP = f"{_EXPORT} && docker compose up -d --build"
-# Builds while the old stack still serves; the outage runs from `down` to the end of `up`.
-_RECREATE_NETWORKS = f"{_EXPORT} && docker compose build && docker compose down && docker compose up -d"
 
 
 def _ss_build(ref: str) -> str:
@@ -1126,24 +1003,6 @@ def evaluate(
                 )
             )
 
-    # Tunnel network ---------------------------------------------------------------------------------------------------
-    # Compose keeps a network with no definition hash whatever its definition asks. deploy.sh refuses one without IPv6;
-    # this row catches a deploy by hand.
-    network_label = "tunnel network: IPv6"
-    if obs.tunnel_network_ipv6 is None:
-        checks.append(Check(network_label, "fail", f"network {obs.tunnel_network} does not exist", _UP))
-    elif not obs.tunnel_network_ipv6:
-        checks.append(
-            Check(
-                network_label, "fail",
-                f"network {obs.tunnel_network} has no IPv6, so tunnels cannot reach IPv6 destinations. Recreating it "
-                'takes the portal and every tunnel down (docs/operations/index.md, "Recreating a network")',
-                _RECREATE_NETWORKS
-            )
-        )
-    else:
-        checks.append(Check(network_label, "ok", obs.tunnel_network))
-
     # Tunnel image -----------------------------------------------------------------------------------------------------
     # Compose neither builds this image nor owns these containers; the
     # reconciler does. The image check has no race; the per-container checks do.
@@ -1263,31 +1122,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         prog="verify-deploy.py",
         description="Assert every running container is on an image built from this checkout.",
     )
-    print_modes = parser.add_mutually_exclusive_group()
-    print_modes.add_argument(
+    parser.add_argument(
         "--print-revision",
         action="store_true",
         help="Print the revision a build from --repo would carry, and exit. Export this "
         "as GIT_REVISION before building so both halves agree.",
     )
-    print_modes.add_argument(
+    parser.add_argument(
         "--print-shell-overrides",
         action="store_true",
         help="Read `docker compose config --no-interpolate --format json` on stdin and print, one per "
         "line, the variables compose passes to a service that are exported in this shell and change "
         "what compose resolves (names only), then exit."
-    )
-    print_modes.add_argument(
-        "--print-recreated-networks",
-        action="store_true",
-        help="Ask compose to plan `up -d --build` in --project-dir (`--dry-run`), print, one per line, the networks "
-        "it would remove and recreate, and exit."
-    )
-    print_modes.add_argument(
-        "--print-tunnel-network-without-ipv6",
-        action="store_true",
-        help="Print the name of the portal's tunnel network in --project-dir's compose config if it exists without "
-        "IPv6, and exit."
     )
     parser.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON")
     parser.add_argument(
@@ -1343,18 +1189,6 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     return parser.parse_args(list(argv))
 
 
-def _stdin_compose_config(flag: str) -> dict:
-    """Compose config JSON from stdin, shape-checked. Raises CollectError naming `flag` when there is none."""
-    # sys.stdin is None with fd 0 closed (see read_expected_tunnels).
-    if sys.stdin is None:
-        raise CollectError(f"{flag} needs compose config JSON on stdin: stdin is closed")
-    try:
-        config = json.loads(sys.stdin.read())
-    except (OSError, ValueError) as exc:
-        raise CollectError(f"{flag} needs compose config JSON on stdin: {exc}") from exc
-    return validate_compose_config(config)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
@@ -1367,34 +1201,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.print_shell_overrides:
+        # sys.stdin is None with fd 0 closed (see read_expected_tunnels).
+        if sys.stdin is None:
+            print(
+                "verify-deploy: --print-shell-overrides needs compose config JSON on stdin: stdin is closed",
+                file=sys.stderr,
+            )
+            return 2
         try:
-            config = _stdin_compose_config("--print-shell-overrides")
-            names = shell_overrides(config, os.environ, run_command, args.project_dir)
+            config = json.loads(sys.stdin.read())
+        except (OSError, ValueError) as exc:
+            print(f"verify-deploy: --print-shell-overrides needs compose config JSON on stdin: {exc}", file=sys.stderr)
+            return 2
+        try:
+            names = shell_overrides(validate_compose_config(config), os.environ, run_command, args.project_dir)
         except CollectError as exc:
             print(f"verify-deploy: {exc}", file=sys.stderr)
             return 2
         for name in names:
             print(name)
-        return 0
-
-    if args.print_recreated_networks:
-        try:
-            networks = recreated_networks(run_command, args.project_dir)
-        except CollectError as exc:
-            print(f"verify-deploy: {exc}", file=sys.stderr)
-            return 2
-        for network in networks:
-            print(network)
-        return 0
-
-    if args.print_tunnel_network_without_ipv6:
-        try:
-            network = tunnel_network_without_ipv6(run_command, args.project_dir)
-        except CollectError as exc:
-            print(f"verify-deploy: {exc}", file=sys.stderr)
-            return 2
-        if network:
-            print(network)
         return 0
 
     if args.expected_tunnels_from is not None and not args.tunnels:

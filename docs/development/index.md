@@ -6,7 +6,7 @@ This page covers the contributor workflow: environment setup, running the stack,
 
 - [`uv`](https://docs.astral.sh/uv/) — manages Python and virtualenvs
 - Python, at the minor in `portal/.python-version` — uv installs it for you
-- Docker Engine 27.0 or newer + Docker Compose 2.31 or newer — only if you want to run the full stack locally ([why 27.0](../deployment/index.md))
+- Docker Engine 27.0 or newer + Docker Compose v2 — only if you want to run the full stack locally ([why 27.0](../deployment/index.md))
 - [`prek`](https://prek.j178.dev) — a drop-in, faster replacement for `pre-commit`, used for git hooks
 
 The deployment-side prerequisites (TLS certificates, SMTP, Docker Hardened Images registry login) are only needed when running the full stack end-to-end. They are not required to write and test Python changes.

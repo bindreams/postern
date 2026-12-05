@@ -78,7 +78,6 @@ markers = [
     "e2e_edge: end-to-end tests for nginx edge fronting (EDGE_PROFILE=cloudflare); spin up postern-e2e-edge on port 8453 (slow, requires docker; opt in with -m e2e_edge)",
     "haproxy_harness: runs the docker-proxy Lua policy suite in the pinned HAProxy image (needs a docker daemon, no network: skipped without one, a failure when $CI is set to anything but 0 or false). Opt out with `-m 'not haproxy_harness'`",
     "compose_cli: parses compose files with the real `docker compose config` CLI (no daemon needed). Opt out with `-m 'not compose_cli'`",
-    "compose_daemon: runs `docker compose` against a Docker daemon with scratch images and no network (skipped without a daemon, a failure when $CI is set to anything but 0 or false). Opt out with `-m 'not compose_daemon'`",
 ]
 
 [tool.ty.rules]

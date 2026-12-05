@@ -10,18 +10,11 @@ import json
 import os
 import subprocess
 import sys
-import uuid
 from pathlib import Path
 
 import pytest
 
-from ._compose import (
-    compose_project,
-    load_verify_deploy,
-    require_docker_daemon,
-    run_compose_config,
-    scrubbed_names,
-)
+from ._compose import compose_project, load_verify_deploy, run_compose_config, scrubbed_names
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "verify-deploy.py"
@@ -146,28 +139,11 @@ HEAD = "c" * 40
 # and this fixture keeps the third-party branch of verify-deploy covered.
 _CONFIG_JSON = """
 {"name": "postern", "services": {
-  "portal": {"image": "local/postern-portal", "build": {"context": "."}, "environment": {"SHADOWSOCKS_NETWORK": "ss"}},
+  "portal": {"image": "local/postern-portal", "build": {"context": "."}},
   "nginx": {"image": "local/nginx", "build": {"context": "./nginx"}},
   "docker-proxy": {"image": "tecnativa/docker-socket-proxy:v0.4.2"}
-}, "networks": {"shadowsocks": {"name": "ss", "driver": "bridge", "enable_ipv6": true}}}
+}}
 """
-
-
-def _portal_config(environment: dict) -> "vd.Completed":
-    """A one-service compose config whose portal has `environment` on top of the tunnel network's name."""
-    portal = {
-        "image": "local/postern-portal",
-        "build": {"context": "."},
-        "environment": {"SHADOWSOCKS_NETWORK": "ss", **environment},
-    }
-    return _ok(
-        json.dumps({"name": "postern", "services": {"portal": portal}, "networks": {"shadowsocks": {"name": "ss"}}})
-    )
-
-
-def _network_record(enable_ipv6) -> str:
-    """`docker network inspect`'s native JSON array for one network, trimmed to the keys the parser reads."""
-    return json.dumps([{"Name": "ss", "EnableIPv6": enable_ipv6}])
 
 
 def _container_record(
@@ -247,7 +223,6 @@ class FakeRunner:
         tunnels_out=None,
         config_out=None,
         ps_out=None,
-        network_out=None,
     ):
         self.image_overrides = image_overrides or {}
         self.calls: list[tuple[list[str], object]] = []
@@ -277,13 +252,9 @@ class FakeRunner:
                                     ] and not any(x.startswith("ss-") for x in a),
                 containers_out if isinstance(containers_out, vd.Completed) else _ok(containers_out)
             ),
-            (
-                lambda a: a[:3] == ["docker", "network", "inspect"],
-                _ok(_network_record(True)) if network_out is None else network_out
-            ),
         ]
 
-    def __call__(self, argv, cwd=None, *, stdin=None):
+    def __call__(self, argv, cwd=None):
         argv = list(argv)
         self.calls.append((argv, cwd))
         # Image inspects are keyed on a dynamic ref, so they bypass the rules.
@@ -471,7 +442,18 @@ def test_collect_scopes_tunnels_to_this_deployments_instance():
 def test_collect_honors_an_instance_id_override():
     """INSTANCE_ID reaches the portal as a passthrough, same as SHADOWSOCKS_IMAGE;
     `docker compose config` already resolves it into services.portal.environment."""
-    config = _portal_config({"INSTANCE_ID": "custom-id"})
+    config = _ok(
+        json.dumps({
+            "name": "postern",
+            "services": {
+                "portal": {
+                    "image": "local/postern-portal",
+                    "build": {"context": "."},
+                    "environment": {"INSTANCE_ID": "custom-id"},
+                },
+            },
+        })
+    )
     runner = FakeRunner(tunnels=True, config_out=config)
     _collect(runner, tunnels=True)
     ps_call = next(a for a, _ in runner.calls if a[:2] == ["docker", "ps"] and any("postern.managed" in t for t in a))
@@ -481,7 +463,18 @@ def test_collect_honors_an_instance_id_override():
 def test_collect_fails_on_an_instance_id_the_portal_would_refuse():
     """The portal refuses to run with this id, so no container carries it: the gate must say so, naming the value
     and the pattern, instead of filtering on a label that matches nothing."""
-    config = _portal_config({"INSTANCE_ID": "prod:eu"})
+    config = _ok(
+        json.dumps({
+            "name": "postern",
+            "services": {
+                "portal": {
+                    "image": "local/postern-portal",
+                    "build": {"context": "."},
+                    "environment": {"INSTANCE_ID": "prod:eu"},
+                },
+            },
+        })
+    )
     with pytest.raises(vd.CollectError) as excinfo:
         _collect(FakeRunner(tunnels=True, config_out=config), tunnels=True)
     assert "'prod:eu'" in str(excinfo.value)
@@ -971,134 +964,6 @@ def test_a_null_environment_value_is_treated_as_unset():
     assert vd.resolve_instance_id(config, "postern") == "postern"
 
 
-# Tunnel network -------------------------------------------------------------------------------------------------------
-def _network_config(env: dict, networks) -> dict:
-    return {"services": {"portal": {"image": "i", "environment": env}}, "networks": networks}
-
-
-def test_resolve_tunnel_network_is_the_compose_network_the_portal_names():
-    networks = {"mta": {"name": "mta-submit"}, "shadowsocks": {"name": "custom-ss"}}
-    assert vd.resolve_tunnel_network(_network_config({"SHADOWSOCKS_NETWORK": "custom-ss"}, networks)) == "custom-ss"
-
-
-def test_resolve_tunnel_network_is_case_insensitive_like_the_portal():
-    config = _network_config({"shadowsocks_network": "ss"}, {"shadowsocks": {"name": "ss"}})
-    assert vd.resolve_tunnel_network(config) == "ss"
-
-
-@pytest.mark.parametrize(
-    "env, networks",
-    [
-        ({}, {"shadowsocks": {"name": "ss"}}),
-        ({"SHADOWSOCKS_NETWORK": None}, {"shadowsocks": {"name": "ss"}}),
-        ({"SHADOWSOCKS_NETWORK": ""}, {"shadowsocks": {"name": ""}}),
-        ({"SHADOWSOCKS_NETWORK": "ss"}, {}),
-        ({"SHADOWSOCKS_NETWORK": "ss"}, {"shadowsocks": {"name": "other"}}),
-        ({"SHADOWSOCKS_NETWORK": "ss"}, {"ss": {}}),
-    ],
-    ids=["unset", "null", "empty", "no networks", "another name", "no name"],
-)
-def test_resolve_tunnel_network_has_no_default(env, networks):
-    """The gate checks the network the portal attaches tunnels to, so a name it cannot resolve is not guessed."""
-    with pytest.raises(vd.CollectError, match="tunnel network"):
-        vd.resolve_tunnel_network(_network_config(env, networks))
-
-
-def test_resolve_tunnel_network_rejects_a_name_that_would_forge_a_report_row():
-    config = _network_config({"SHADOWSOCKS_NETWORK": "ss\n[OK]"}, {"shadowsocks": {"name": "ss\n[OK]"}})
-    with pytest.raises(vd.CollectError, match="control characters"):
-        vd.resolve_tunnel_network(config)
-
-
-@pytest.mark.parametrize("enable_ipv6", [True, False])
-def test_collect_reads_whether_the_tunnel_network_has_ipv6(enable_ipv6):
-    runner = FakeRunner(network_out=_ok(_network_record(enable_ipv6)))
-    obs = _collect(runner)
-    assert (obs.tunnel_network, obs.tunnel_network_ipv6) == ("ss", enable_ipv6)
-    assert ["docker", "network", "inspect", "ss"] in [argv for argv, _ in runner.calls]
-
-
-def test_collect_records_a_missing_tunnel_network_as_none():
-    obs = _collect(
-        FakeRunner(network_out=vd.Completed(1, "[]\n", "Error response from daemon: network ss not found\n"))
-    )
-    assert obs.tunnel_network_ipv6 is None
-
-
-@pytest.mark.parametrize(
-    "stderr",
-    [
-        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
-        "Error response from daemon: network ss is ambiguous (2 matches found on name)",
-        "Error response from daemon: network ss-other not found",
-    ],
-    ids=["no daemon", "ambiguous", "another network not found"],
-)
-def test_collect_raises_when_the_tunnel_network_inspect_fails_for_another_reason(stderr):
-    """Only the daemon's "not found" for this network means it is absent; any other failure is no answer."""
-    with pytest.raises(vd.CollectError, match="docker network inspect ss"):
-        _collect(FakeRunner(network_out=vd.Completed(1, "[]\n", stderr)))
-
-
-# deploy.sh's pre-flight: `--print-tunnel-network-without-ipv6`.
-@pytest.mark.parametrize(
-    "network_out, printed",
-    [
-        (_ok(_network_record(False)), "ss\n"),
-        (_ok(_network_record(True)), ""),
-        (vd.Completed(1, "[]\n", "Error response from daemon: network ss not found\n"), ""),
-    ],
-    ids=["ipv4", "ipv6", "absent"],
-)
-def test_print_tunnel_network_without_ipv6(tmp_path, monkeypatch, capsys, network_out, printed):
-    runner = FakeRunner(network_out=network_out)
-    monkeypatch.setattr(vd, "run_command", runner)
-    assert vd.main(["--print-tunnel-network-without-ipv6", "--project-dir", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == printed
-    assert [argv for argv, _ in runner.calls] == [
-        ["docker", "compose", "config", "--format", "json"],
-        ["docker", "network", "inspect", "ss"],
-    ]
-    assert runner.calls[0][1] == tmp_path
-
-
-@pytest.mark.parametrize(
-    "runner",
-    [
-        FakeRunner(network_out=vd.Completed(1, "[]\n", "Cannot connect to the Docker daemon")),
-        FakeRunner(network_out=_ok(json.dumps([{"Name": "ss-other", "EnableIPv6": False}]))),
-        FakeRunner(config_out=_portal_config({"SHADOWSOCKS_NETWORK": ""})),
-        FakeRunner(config_out=vd.Completed(1, "", "no configuration file provided")),
-    ],
-    ids=["inspect failed", "another network", "no tunnel network", "compose config failed"],
-)
-def test_print_tunnel_network_without_ipv6_exits_two_without_an_answer(tmp_path, monkeypatch, capsys, runner):
-    monkeypatch.setattr(vd, "run_command", runner)
-    assert vd.main(["--print-tunnel-network-without-ipv6", "--project-dir", str(tmp_path)]) == 2
-    out = capsys.readouterr()
-    assert out.out == ""
-    assert out.err.startswith("verify-deploy: ")
-
-
-@pytest.mark.parametrize(
-    "stdout",
-    [
-        "not json", "{}", "[]",
-        json.dumps([{}, {}]), "[5]",
-        json.dumps([{"Name": "ss"}]),
-        _network_record("true"),
-        json.dumps([{"Name": "ss-other", "EnableIPv6": True}])
-    ],
-    ids=[
-        "unparseable", "not an array", "no record", "two records", "not an object", "no flag", "flag is a string",
-        "another network"
-    ],
-)
-def test_collect_raises_on_a_network_record_of_an_unexpected_shape(stdout):
-    with pytest.raises(vd.CollectError, match="docker network inspect ss"):
-        _collect(FakeRunner(network_out=_ok(stdout)))
-
-
 # Shell overrides ------------------------------------------------------------------------------------------------------
 _UNINTERPOLATED = {
     "services": {
@@ -1138,7 +1003,7 @@ class _OverrideRunner:
         self.stdout = stdout
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv, cwd, *, stdin=None):
+    def __call__(self, argv, cwd):
         argv = list(argv)
         self.calls.append(argv)
         unset = argv[2] if argv[:2] == ["env", "-u"] else ""
@@ -1204,10 +1069,10 @@ def test_shell_overrides_reports_a_name_whose_variant_probe_is_unparseable(tmp_p
 
     class Runner(_OverrideRunner):
 
-        def __call__(self, argv, cwd, *, stdin=None):
+        def __call__(self, argv, cwd):
             if argv[:2] == ["env", "-u"]:
                 return vd.Completed(0, "not json", "")
-            return super().__call__(argv, cwd, stdin=stdin)
+            return super().__call__(argv, cwd)
 
     assert vd.shell_overrides(_UNINTERPOLATED, {"AWS_REGION": "y"}, Runner(set()), tmp_path) == ["AWS_REGION"]
 
@@ -1282,9 +1147,6 @@ _MALFORMED_CONFIGS = {
     "name is a list": {"name": ["p"], "services": {"portal": {"image": "i"}}},
     "image is a number": {"services": {"portal": {"image": 5}}},
     "image is a mapping": {"services": {"portal": {"image": {"name": "i"}}}},
-    "networks is a list": {"services": {"portal": {"image": "i"}}, "networks": ["ss"]},
-    "network is a string": {"services": {"portal": {"image": "i"}}, "networks": {"ss": "ss"}},
-    "network name is a number": {"services": {"portal": {"image": "i"}}, "networks": {"ss": {"name": 5}}},
 }  # yapf: disable
 
 
@@ -1383,267 +1245,6 @@ def test_print_shell_overrides_rejects_unparseable_input(monkeypatch, capsys):
     assert "verify-deploy:" in capsys.readouterr().err
 
 
-# Networks a deploy would recreate -------------------------------------------------------------------------------------
-def _event(id_: str, text: str, status: str = "Working") -> str:
-    return json.dumps({"id": id_, "status": status, "text": text})
-
-
-# Compose 5.7.0's `--progress json` plan for `up -d --build --dry-run`, one event per line.
-_PLAN_RECREATE = [
-    _event("Container p-web-1", "Stopping"),
-    _event("Container p-web-1", "Stopped", "Done"),
-    _event("Network ss", "Removing"),
-    _event("Network ss", "Removed", "Done"),
-    _event("Network ss", "Creating"),
-    _event("Network ss", "Created", "Done"),
-    _event("Container p-web-1", "Starting"),
-    _event("Container p-web-1", "Started", "Done"),
-]
-_PLAN_CREATE = [
-    _event("Network ss", "Creating"),
-    _event("Network ss", "Created", "Done"),
-    _event("Container p-web-1", "Creating"),
-    _event("Container p-web-1", "Created", "Done"),
-]
-_PLAN_UNCHANGED = [_event("Image web", "Built", "Done"), _event("Container p-web-1", "Running", "Done")]
-
-
-def _event_v2(id_: str, status: str) -> str:
-    """Compose 2.x: the action is the event's `status`, and an empty `text` is omitted (pkg/progress/json.go)."""
-    return json.dumps({"dry-run": True, "id": id_, "status": status})
-
-
-# Compose 2.x (2.29 to 2.40) for the same plans. 2.x reports only the removal's end (removeDivergedNetwork).
-_PLAN_RECREATE_V2 = [
-    _event_v2("Container p-web-1", "Stopping"),
-    _event_v2("Container p-web-1", "Stopped"),
-    _event_v2("Network ss", "Removed"),
-    _event_v2("Network ss", "Creating"),
-    _event_v2("Network ss", "Created"),
-    _event_v2("Container p-web-1", "Started"),
-]
-_PLAN_UNCHANGED_V2 = [_event_v2("Container p-web-1", "Running")]
-
-
-@pytest.mark.parametrize(
-    "lines, expected",
-    [
-        (_PLAN_RECREATE, ["ss"]),
-        (_PLAN_CREATE, []),
-        (_PLAN_UNCHANGED, []),
-        (
-            [_event("Network b", "Removing"),
-             _event("Network a", "Removing"),
-             _event("Network b", "Removed")],
-            ["a", "b"],
-        ),
-        ([_event("Network ss", "Removed", "Done"), *_PLAN_UNCHANGED], ["ss"]),
-        # Compose's own warnings stay plain text under --progress json.
-        (["WARN[0000] a warning", *_PLAN_RECREATE, ""], ["ss"]),
-        ([_event("Container ss", "Removing"),
-          _event("Volume ss", "Removing"), *_PLAN_UNCHANGED], []),
-        (_PLAN_RECREATE_V2, ["ss"]),
-        (_PLAN_UNCHANGED_V2, []),
-        ([_event_v2("Container ss", "Removed"), *_PLAN_UNCHANGED_V2], []),
-    ],
-    ids=[
-        "recreate", "create", "unchanged", "two", "removed only", "warnings", "not a network", "compose 2 recreate",
-        "compose 2 unchanged", "compose 2 not a network"
-    ],
-)
-def test_the_networks_a_plan_recreates(lines, expected):
-    assert vd.plan_recreated_networks("\n".join(lines)) == expected
-
-
-@pytest.mark.parametrize(
-    "plan",
-    [
-        "",
-        " Network ss Removing\n Network ss Removed\n Container p-web-1 Running\n",
-        '["Network ss", "Removing"]\n{"id": "Network ss"}\n',
-    ],
-    ids=["empty", "plain text", "no events"],
-)
-def test_a_plan_without_events_is_an_error(plan):
-    """A plan compose did not write as events could hide a removal."""
-    with pytest.raises(vd.CollectError, match="no plan"):
-        vd.plan_recreated_networks(plan)
-
-
-class _PlanRunner:
-    """Answers every call with `result`."""
-
-    def __init__(self, result):
-        self.result = result
-        self.calls: list[tuple[list[str], Path | None]] = []
-
-    def __call__(self, argv, cwd, *, stdin=None):
-        self.calls.append((list(argv), cwd))
-        return self.result
-
-
-def test_print_recreated_networks_plans_the_deploys_own_up(tmp_path, monkeypatch, capsys):
-    runner = _PlanRunner(vd.Completed(0, "", "\n".join(_PLAN_RECREATE)))
-    monkeypatch.setattr(vd, "run_command", runner)
-    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == "ss\n"
-    # deploy.sh's compose_up runs `docker compose up -d --build`.
-    assert runner.calls == [(["docker", "compose", "--progress", "json", "up", "-d", "--build", "--dry-run"], tmp_path)]
-
-
-def test_print_recreated_networks_prints_nothing_when_no_network_is_recreated(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(vd, "run_command", _PlanRunner(vd.Completed(0, "", "\n".join(_PLAN_UNCHANGED))))
-    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == ""
-
-
-@pytest.mark.parametrize(
-    "result",
-    [vd.Completed(1, "", "unknown flag: --dry-run"),
-     vd.Completed(0, "", " Container p-web-1 Running")],
-    ids=["compose failed", "no events"],
-)
-def test_print_recreated_networks_exits_two_without_a_plan(tmp_path, monkeypatch, capsys, result):
-    monkeypatch.setattr(vd, "run_command", _PlanRunner(result))
-    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 2
-    out = capsys.readouterr()
-    assert out.out == ""
-    assert out.err.startswith("verify-deploy: ") and result.stderr.strip() in out.err
-
-
-# A `docker` that prompts as compose does, reading the answer from stdin.
-_PROMPTING_DOCKER = r"""#!/usr/bin/env bash
-if IFS= read -r answer; then
-    printf '{"id":"Network ss","status":"Working","text":"Removing"}\n' >&2
-    exit 0
-fi
-echo "prompt: no answer on stdin" >&2
-exit 1
-"""
-
-
-def test_the_plan_never_reads_the_deploying_shells_stdin(tmp_path):
-    """A compose prompt during the plan fails instead of waiting on, or answering from, the operator's terminal."""
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    docker = bindir / "docker"
-    docker.write_text(_PROMPTING_DOCKER, encoding="utf-8")
-    docker.chmod(0o755)
-    proc = subprocess.run(
-        [sys.executable, str(SCRIPT), "--print-recreated-networks", "--project-dir",
-         str(tmp_path)],
-        input="y\n",
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"},
-        # Failure bound on a child process, below pyproject's `timeout = 30`.
-        timeout=20,
-    )
-    assert (proc.returncode, proc.stdout) == (2, ""), proc.stderr
-    assert "prompt: no answer on stdin" in proc.stderr
-
-
-# Real daemon: compose's own plan for the network definitions a deploy meets, and the gate after it. Scratch images,
-# never started: no pull, no network. Containers attached from outside the project do not change the plan (measured
-# by hand).
-_PLAN_NETWORKS = {
-    "ipv4": "",
-    "ipv6 by driver option": '    driver_opts:\n      com.docker.network.enable_ipv6: "true"\n',
-    "ipv6": "    enable_ipv6: true\n",
-}
-# Each test runs up to three `_compose` calls (setup, deploy, teardown) and a few unbounded ones through
-# verify-deploy, so it gets its own bound above pyproject's `timeout = 30`: a hung child fails by name first.
-_DAEMON_TEST_TIMEOUT = 90
-
-
-def _plan_project(directory: Path, name: str, network: str) -> None:
-    (directory / "idle").mkdir(exist_ok=True)
-    (directory / "idle" / "Dockerfile").write_text('FROM scratch\nCMD ["/never-started"]\n', encoding="utf-8")
-    (directory / "compose.yaml").write_text(
-        f"name: {name}\n"
-        "services:\n"
-        "  portal:\n"
-        "    build: ./idle\n"
-        f"    image: {name}-idle:test\n"
-        "    networks: [tunnels]\n"
-        "    environment:\n"
-        f"      SHADOWSOCKS_NETWORK: {name}-tunnels\n"
-        "networks:\n"
-        "  tunnels:\n"
-        f"    name: {name}-tunnels\n"
-        "    driver: bridge\n" + _PLAN_NETWORKS[network],
-        encoding="utf-8",
-    )
-
-
-def _compose(directory: Path, *args: str) -> None:
-    # Failure bound on a child process.
-    subprocess.run(["docker", "compose", *args], cwd=directory, check=True, capture_output=True, timeout=20)
-
-
-@pytest.fixture
-def scratch_project(tmp_path):
-    """A unique compose project name in `tmp_path`. Teardown removes its containers, networks and images; pytest
-    reports a teardown failure apart from the test's own."""
-    require_docker_daemon("it plans a compose deploy against real networks")
-    yield f"postern-plan-{uuid.uuid4().hex[:12]}"
-    _compose(tmp_path, "down", "--rmi", "all")
-
-
-@pytest.mark.compose_daemon
-@pytest.mark.timeout(_DAEMON_TEST_TIMEOUT)
-@pytest.mark.parametrize(
-    "deployed, deploying, recreated",
-    [
-        ("ipv4", "ipv6", True),
-        ("ipv6 by driver option", "ipv6", True),  # IPv6 already on, from another definition
-        ("ipv6", "ipv6", False),
-        (None, "ipv6", False),
-    ],
-    ids=["ipv4 to ipv6", "ipv6 by driver option to ipv6", "unchanged", "absent"],
-)
-def test_the_plan_names_the_networks_compose_would_recreate(
-    tmp_path, capsys, scratch_project, deployed, deploying, recreated
-):
-    name = scratch_project
-    if deployed is not None:
-        _plan_project(tmp_path, name, deployed)
-        _compose(tmp_path, "up", "--no-start", "--build")
-    _plan_project(tmp_path, name, deploying)
-    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == (f"{name}-tunnels\n" if recreated else "")
-
-
-@pytest.mark.compose_daemon
-@pytest.mark.timeout(_DAEMON_TEST_TIMEOUT)
-@pytest.mark.parametrize("hashless_ipv4, status", [(True, "fail"), (False, "ok")], ids=["hash-less ipv4", "ipv6"])
-def test_a_tunnel_network_the_plan_keeps_without_ipv6_is_refused_before_and_failed_after_the_deploy(
-    tmp_path, capsys, scratch_project, hashless_ipv4, status
-):
-    """Compose keeps a network with no config-hash label whatever its definition asks (an older Compose wrote none), so
-    the plan cannot flag it. deploy.sh's pre-flight names it, and the post-deploy gate fails it."""
-    name = scratch_project
-    _plan_project(tmp_path, name, "ipv6")
-    if hashless_ipv4:
-        labels = [f"--label=com.docker.compose.project={name}", "--label=com.docker.compose.network=tunnels"]
-        subprocess.run(["docker", "network", "create", "--ipv6=false", *labels, f"{name}-tunnels"],
-                       check=True,
-                       capture_output=True,
-                       timeout=20)
-    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == ""
-    # Absent (the ipv6 case, before `up`) is fine: Compose creates it as defined.
-    assert vd.main(["--print-tunnel-network-without-ipv6", "--project-dir", str(tmp_path)]) == 0
-    assert capsys.readouterr().out == (f"{name}-tunnels\n" if hashless_ipv4 else "")
-
-    _compose(tmp_path, "up", "--no-start", "--build")
-    vd.main(["--project-dir", str(tmp_path), "--expected-revision", HEAD, "--json"])
-    report = json.loads(capsys.readouterr().out)
-    network = {c["label"]: c for c in report["checks"]}["tunnel network: IPv6"]
-    assert network["status"] == status, network
-    assert f"{name}-tunnels" in network["detail"]
-
-
 # Instance resolution --------------------------------------------------------------------------------------------------
 def test_resolve_instance_id_defaults_to_the_project_name():
     assert vd.resolve_instance_id({"services": {}}, "postern") == "postern"
@@ -1700,8 +1301,6 @@ def _obs(**overrides):
         tag_revisions={"local/postern-portal": HEAD, _PROXY_REF: _PROXY_REV, "local/shadowsocks-server": HEAD},
         ss_image="local/shadowsocks-server",
         ss_containers=(),
-        tunnel_network="ss",
-        tunnel_network_ipv6=True,
     )
     base.update(overrides)
     return vd.Observation(**base)
@@ -1718,29 +1317,6 @@ def _labels(report):
 def test_clean_deployment_passes():
     report = vd.evaluate(_obs(), HEAD)
     assert report.exit_code == 0, vd.render_text(report)
-
-
-def test_a_tunnel_network_with_ipv6_passes():
-    check = _labels(vd.evaluate(_obs(), HEAD))["tunnel network: IPv6"]
-    assert (check.status, check.detail) == ("ok", "ss")
-
-
-def test_a_tunnel_network_without_ipv6_fails_with_the_recreate_commands():
-    report = vd.evaluate(_obs(tunnel_network_ipv6=False), HEAD)
-    check = _labels(report)["tunnel network: IPv6"]
-    assert check.status == "fail" and report.exit_code == 1
-    assert "ss" in check.detail and '"Recreating a network"' in check.detail
-    # Builds while the old stack serves, then recreates the network with the stack.
-    assert check.fix == (
-        'GIT_REVISION="$(scripts/verify-deploy.py --print-revision)" && export GIT_REVISION && docker compose build '
-        "&& docker compose down && docker compose up -d"
-    )
-
-
-def test_a_missing_tunnel_network_fails():
-    check = _labels(vd.evaluate(_obs(tunnel_network_ipv6=None), HEAD))["tunnel network: IPv6"]
-    assert check.status == "fail"
-    assert "ss" in check.detail and "docker compose up -d --build" in check.fix
 
 
 def test_missing_container_fails():
@@ -2230,25 +1806,6 @@ def test_print_revision_mode_emits_one_line(repo):
                          text=True).stdout
     assert out.strip() == vd.git_revision(repo)
     assert len(out.strip().splitlines()) == 1
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [
-        ["--print-revision", "--print-shell-overrides"],
-        ["--print-revision", "--print-recreated-networks"],
-        ["--print-shell-overrides", "--print-recreated-networks"],
-    ],
-)
-def test_two_print_modes_are_a_usage_error(flags, monkeypatch, capsys):
-    """Each mode prints one answer and exits; a second one would be silently ignored."""
-    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
-    with pytest.raises(SystemExit) as exc:
-        vd.main(flags)
-    assert exc.value.code == 2
-    out = capsys.readouterr()
-    assert out.out == ""
-    assert "not allowed with argument" in out.err
 
 
 def test_parse_args_defaults_both_dirs_to_the_repo_root():

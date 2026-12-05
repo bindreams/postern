@@ -505,7 +505,7 @@ def _ipv6_default_gateways(name: str) -> set[str]:
     return gateways
 
 
-def test_created_container_reaches_ipv6_through_its_network(fresh_user, fresh_connection):
+def test_created_container_has_an_ipv6_address_and_default_route(fresh_user, fresh_connection):
     """A tunnel container needs an IPv6 address and an IPv6 default route, or every IPv6 destination a client
     sends through it fails."""
     email = "ipv6route@postern.test"

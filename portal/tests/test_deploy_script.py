@@ -59,8 +59,42 @@ esac
 # when it matches, the call fails. Checked after the branches with their own
 # canned stdout, so a fixture can still fail e.g. "compose config -q" (which
 # has no output of its own to fake) without special-casing it here.
+#
+# Networks: FAKE_NETWORKS answers `network ls` until `compose down` has run, FAKE_NETWORKS_AFTER_DOWN after it.
 DOCKER_SHIM = r"""#!/usr/bin/env bash
 printf 'docker|%s|%s\n' "$PWD" "$*" >> "$DEPLOY_TEST_LOG"
+if [[ "$1" == "version" ]]; then
+    printf '%s\n' "${FAKE_DOCKER_ENGINE_VERSION-29.1.3}"
+    exit 0
+fi
+if [[ "$1 ${2:-}" == "network ls" ]]; then
+    if [[ -f "$DEPLOY_TEST_LOG.down" ]]; then
+        printf '%s\n' ${FAKE_NETWORKS_AFTER_DOWN-bridge host none}
+    else
+        printf '%s\n' ${FAKE_NETWORKS-bridge host none shadowsocks}
+    fi
+    exit 0
+fi
+if [[ "$1 ${2:-}" == "network inspect" && "$*" == *EnableIPv6* ]]; then
+    printf '%s\n' "${FAKE_NETWORK_IPV6-true}"
+    exit 0
+fi
+if [[ "$1 ${2:-}" == "network inspect" && "$*" == *Containers* ]]; then
+    printf '%s ' ${FAKE_NETWORK_HOLDERS:-}
+    echo
+    exit 0
+fi
+if [[ "$1 ${2:-}" == "compose down" ]]; then
+    touch "$DEPLOY_TEST_LOG.down"
+    if [[ -n "${FAKE_DOCKER_FAIL:-}" && "$*" == *"$FAKE_DOCKER_FAIL"* ]]; then
+        exit 1
+    fi
+    exit 0
+fi
+if [[ "$1 ${2:-}" == "compose run" && "$*" == *shadowsocks_network* ]]; then
+    printf '%s\n' "${FAKE_PORTAL_SS_NETWORK-shadowsocks}"
+    exit 0
+fi
 if [[ "$1 ${2:-} ${3:-}" == "compose config --services" ]]; then
     printf '%s\n' ${FAKE_COMPOSE_SERVICES:-nginx portal docker-proxy}
     exit 0
@@ -234,6 +268,45 @@ def test_help_exits_zero_and_touches_nothing(tmp_path):
     proc, calls = _run(tmp_path, "--help")
     assert proc.returncode == 0
     assert calls == []
+
+
+# Docker Engine version ================================================================================================
+@pytest.mark.parametrize(
+    "version, accepted",
+    [
+        ("26.1.4", False),
+        ("26.99.0", False),
+        ("20.10.24", False),
+        ("3.0.0", False),  # a string compare would put "3" after "27"
+        ("27.0.0", True),
+        ("27.0.0-rc.1", True),
+        ("29.1.3", True),
+        ("100.0.0", True),  # ...and "100" before "27"
+    ],
+)
+def test_the_docker_engine_floor_is_27(tmp_path, version, accepted):
+    """compose.yaml creates the tunnel network with IPv6, which an engine before 27.0 cannot do without daemon
+    configuration; it fails at network creation, after the stack has stopped."""
+    proc, calls = _run(tmp_path, FAKE_DOCKER_ENGINE_VERSION=version)
+    if accepted:
+        assert proc.returncode == 0, proc.stderr
+        return
+    assert proc.returncode != 0
+    assert f"{version}" in proc.stderr and "27.0" in proc.stderr
+    assert [a for a in _args_of(calls, "docker") if not a.startswith("version ")] == []
+
+
+def test_an_unreadable_docker_engine_version_is_refused(tmp_path):
+    proc, calls = _run(tmp_path, FAKE_DOCKER_ENGINE_VERSION="dev")
+    assert proc.returncode != 0
+    assert "'dev'" in proc.stderr and "27.0" in proc.stderr
+    assert [a for a in _args_of(calls, "docker") if not a.startswith("version ")] == []
+
+
+def test_the_engine_version_is_the_servers(tmp_path):
+    """The client and the daemon can differ; the daemon creates the network."""
+    _proc, calls = _run(tmp_path)
+    assert "version --format {{.Server.Version}}" in _args_of(calls, "docker")
 
 
 def test_deploy_script_is_executable():
@@ -449,6 +522,92 @@ def test_a_failed_reconcile_stops_before_verification(tmp_path):
     proc, calls = _run(tmp_path, FAKE_DOCKER_FAIL="postern reconcile")
     assert proc.returncode != 0
     assert not any(a.startswith("scripts/verify-deploy.py --tunnels") for a in _args_of(calls, "python3"))
+
+
+# Tunnel network without IPv6 ==========================================================================================
+# Compose cannot recreate the tunnel network itself while the reconciler's ss-* containers hold it: it stops nginx, then
+# fails. Only a stopped stack frees it (the portal removes its ss-* containers on shutdown).
+IPV4_ONLY = {"FAKE_NETWORK_IPV6": "false"}
+
+
+def _pos(calls, name: str, predicate) -> int:
+    return next(i for i, (n, _cwd, a) in enumerate(calls) if n == name and predicate(a))
+
+
+def test_an_ipv4_only_tunnel_network_is_taken_down_before_compose_up(tmp_path):
+    proc, calls = _run(tmp_path, **IPV4_ONLY)
+    assert proc.returncode == 0, proc.stderr
+    ss_build = _pos(calls, "docker", lambda a: a.startswith("build "))
+    down = _pos(calls, "docker", lambda a: a == "compose down")
+    up = _pos(calls, "docker", lambda a: a == "compose up -d --build")
+    assert ss_build < down < up, "the stack goes down only once both images are built, and comes back with up"
+    assert "Deploy complete" in proc.stdout
+
+
+def test_taking_the_stack_down_says_what_goes_down(tmp_path):
+    proc, _calls = _run(tmp_path, **IPV4_ONLY)
+    out = proc.stdout + proc.stderr
+    assert "shadowsocks" in out and "IPv6" in out
+    assert "every tunnel" in out and "portal" in out
+
+
+def test_an_ipv6_tunnel_network_is_left_alone(tmp_path):
+    proc, calls = _run(tmp_path, FAKE_NETWORK_IPV6="true")
+    assert proc.returncode == 0, proc.stderr
+    assert "compose down" not in _args_of(calls, "docker")
+
+
+@pytest.mark.parametrize("networks", ["bridge host none", "bridge shadowsocks-old my-shadowsocks"])
+def test_a_missing_tunnel_network_is_left_for_compose_to_create(tmp_path, networks):
+    """Names match exactly: `network ls --filter name=` matches substrings."""
+    proc, calls = _run(tmp_path, FAKE_NETWORKS=networks, **IPV4_ONLY)
+    assert proc.returncode == 0, proc.stderr
+    assert "compose down" not in _args_of(calls, "docker")
+    assert not any(a.startswith("network inspect") for a in _args_of(calls, "docker"))
+
+
+def test_the_tunnel_network_is_the_one_the_portal_names(tmp_path):
+    """SHADOWSOCKS_NETWORK renames it; the portal's own setting is what compose resolves for the network's name."""
+    _proc, calls = _run(
+        tmp_path, FAKE_PORTAL_SS_NETWORK="ss-net", FAKE_NETWORKS="bridge shadowsocks ss-net", **IPV4_ONLY
+    )
+    inspects = [a for a in _args_of(calls, "docker") if a.startswith("network inspect")]
+    assert inspects and all(a.endswith(" ss-net") for a in inspects)
+    assert "compose down" in _args_of(calls, "docker")
+
+
+def test_refuses_when_the_network_outlives_the_down(tmp_path):
+    """Another deployment sharing the network, or tunnels a failed shutdown left, still hold it. Those are not this
+    deploy's to remove: name them and stop, before compose up would stop nginx and fail."""
+    proc, calls = _run(
+        tmp_path, FAKE_NETWORKS_AFTER_DOWN="bridge shadowsocks", FAKE_NETWORK_HOLDERS="ss-0123 other-app", **IPV4_ONLY
+    )
+    assert proc.returncode != 0
+    assert "ss-0123 other-app" in proc.stderr
+    assert "aborted at line" not in proc.stderr, "a refusal with its own message, not the ERR trap"
+    docker_calls = _args_of(calls, "docker")
+    assert not any(a.startswith("compose up") for a in docker_calls)
+    assert not any(a.startswith(("rm", "network rm", "network disconnect", "container rm")) for a in docker_calls)
+
+
+def test_a_failed_down_that_leaves_the_network_is_refused_by_name(tmp_path):
+    proc, calls = _run(
+        tmp_path,
+        FAKE_DOCKER_FAIL="compose down",
+        FAKE_NETWORKS_AFTER_DOWN="bridge shadowsocks",
+        FAKE_NETWORK_HOLDERS="ss-0123",
+        **IPV4_ONLY,
+    )
+    assert proc.returncode != 0
+    assert "ss-0123" in proc.stderr
+    assert not any(a.startswith("compose up") for a in _args_of(calls, "docker"))
+
+
+def test_a_failed_down_that_freed_the_network_deploys_on(tmp_path):
+    """What blocks compose up is the network; with it gone the deploy can proceed."""
+    proc, calls = _run(tmp_path, FAKE_DOCKER_FAIL="compose down", **IPV4_ONLY)
+    assert proc.returncode == 0, proc.stderr
+    assert "compose up -d --build" in _args_of(calls, "docker")
 
 
 # Operator notices =====================================================================================================

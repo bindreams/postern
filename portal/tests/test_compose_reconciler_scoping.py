@@ -14,7 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from ._compose import REPO_ROOT, compose_project, load_compose, resolve_compose, run_compose_config
+from ._compose import (
+    E2E_CHAINS,
+    PRODUCTION_CHAINS,
+    REPO_ROOT,
+    compose_project,
+    load_compose,
+    resolve_compose,
+    run_compose_config,
+)
 
 COMPOSE_PROJECT_NAME_EXPR = "${COMPOSE_PROJECT_NAME:-}"
 
@@ -185,18 +193,6 @@ def test_e2e_mta_overlay_merge_agrees_on_the_shadowsocks_network(overlay_relpath
 
 
 # Tunnel network shape =================================================================================================
-_PRODUCTION_STACKS = [
-    ["compose.yaml"],
-    ["compose.yaml", "compose.cert.yaml"],
-    ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml"],
-    ["compose.yaml", "compose.edge.yaml"],
-]
-_E2E_STACKS = [
-    ["portal/tests/e2e/e2e.compose.yaml"],
-    ["portal/tests/e2e/e2e-edge.compose.yaml"],
-    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta.compose.yaml"],
-    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta-real.compose.yaml"],
-]
 _E2E_STACK_ENV = {
     **_E2E_MTA_REAL_ENV,
     "POSTERN_E2E_EDGE_CLIENT_CA_DIR": "/nonexistent-for-config-resolution-only",
@@ -217,12 +213,12 @@ def test_e2e_tunnel_networks_are_shaped_like_production(tmp_path: Path):
     That proof holds for production only while every copy resolves to the same definition as every production stack.
     """
     shapes = {}
-    production = [name for files in _PRODUCTION_STACKS for name in files]
+    production = [name for files in PRODUCTION_CHAINS for name in files]
     project = compose_project(tmp_path, dict.fromkeys(production), {"SECRET_KEY": "x", "DOMAIN": "postern.test"})
-    for files in _PRODUCTION_STACKS:
+    for files in PRODUCTION_CHAINS:
         config = resolve_compose(project, files, {"COMPOSE_PROFILES": "with-mta,with-cert-renewal,with-edge"})
         shapes["+".join(files)] = _tunnel_network_shape(config)
-    for files in _E2E_STACKS:
+    for files in E2E_CHAINS:
         compose_args = [arg for name in files for arg in ("-f", name)] + ["-p", "postern-e2e-shape"]
         config = run_compose_config(compose_args, REPO_ROOT, dict(os.environ, **_E2E_STACK_ENV))
         shapes["+".join(files)] = _tunnel_network_shape(config)

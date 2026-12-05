@@ -169,6 +169,23 @@ check_revision() {
     fi
 }
 
+# compose.yaml creates the tunnel network with IPv6. An engine before 27.0 cannot without daemon configuration and fails
+# at network creation, after `compose up` has stopped the stack. Refuse before anything is built or stopped.
+readonly MIN_DOCKER_ENGINE_MAJOR=27
+
+check_docker_engine() {
+    local version
+    version="$(docker version --format '{{.Server.Version}}')"
+    version="${version%$'\r'}"
+
+    if ! [[ "$version" =~ ^([0-9]+)\. ]]; then
+        die "cannot read the Docker Engine version (got '${version}'); Postern needs ${MIN_DOCKER_ENGINE_MAJOR}.0 or newer"
+    fi
+    if ((10#${BASH_REMATCH[1]} < MIN_DOCKER_ENGINE_MAJOR)); then
+        die "Docker Engine ${version} is older than ${MIN_DOCKER_ENGINE_MAJOR}.0, which Postern needs for the IPv6 tunnel network -- upgrade Docker, then deploy"
+    fi
+}
+
 # Refuse before the image builds: a missing .env or SECRET_KEY fails `config` via the portal's `${SECRET_KEY:?}`.
 check_compose_config() {
     if ! docker compose config -q; then
@@ -258,6 +275,60 @@ build_shadowsocks_image() {
     image="$(resolve_shadowsocks_image)"
     log "Building ${image} (compose does not build this one; context is the repo root)"
     docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t "$image" .
+}
+
+# Tunnel network =======================================================================================================
+# compose.yaml creates the tunnel network with IPv6. One an older deploy created without it must be recreated, and
+# compose cannot do that while the reconciler's ss-* containers hold it: `compose up` stops nginx, then fails. Taking the
+# stack down makes the portal remove them, and compose the network; `compose_up` then recreates it.
+
+# Same source as resolve_shadowsocks_image: compose.yaml gives the network's name and the portal's setting one value.
+resolve_tunnel_network() {
+    local network
+    network="$(docker compose run --rm --no-deps -T portal \
+        python -c 'from postern.settings import Settings; print(Settings().shadowsocks_network)')"
+    printf '%s\n' "${network%$'\r'}"
+}
+
+# Exact match: `docker network ls --filter name=` matches substrings.
+has_line() {
+    local lines="$1" wanted="$2" line
+    while IFS= read -r line; do
+        if [[ "${line%$'\r'}" == "$wanted" ]]; then
+            return 0
+        fi
+    done <<<"$lines"
+    return 1
+}
+
+take_down_ipv4_only_tunnel_network() {
+    local network networks ipv6 holders
+    log "Checking that the tunnel network has IPv6"
+    network="$(resolve_tunnel_network)"
+    networks="$(docker network ls --format '{{.Name}}')"
+    # shellcheck disable=SC2310  # has_line runs no command that can fail
+    if ! has_line "$networks" "$network"; then
+        return 0
+    fi
+    ipv6="$(docker network inspect --format '{{.EnableIPv6}}' "$network")"
+    if [[ "${ipv6%$'\r'}" == true ]]; then
+        return 0
+    fi
+
+    log "The tunnel network ${network} has no IPv6 and must be recreated. Taking the stack down: the portal and every tunnel stay down until compose up below finishes."
+    if ! docker compose down; then
+        warn "docker compose down failed (see above)"
+    fi
+    networks="$(docker network ls --format '{{.Name}}')"
+    # shellcheck disable=SC2310  # has_line runs no command that can fail
+    if ! has_line "$networks" "$network"; then
+        return 0
+    fi
+    local -a held_by=()
+    holders="$(docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' "$network")" || holders=""
+    read -r -a held_by <<<"${holders//$'\r'/}"
+    holders="${held_by[*]}"
+    die "the stack is down, but network ${network} is still held by: ${holders:-(none listed)}. That is another deployment sharing it, or tunnels a failed shutdown left: stop or remove them, then run scripts/deploy.sh again"
 }
 
 # Deploy steps =========================================================================================================
@@ -411,11 +482,13 @@ main() {
     parse_args "$@"
     check_worktree_clean
     check_revision
+    check_docker_engine
     check_compose_config
     warn_shell_overrides
     print_preflight
     resolve_git_revision
     build_shadowsocks_image
+    take_down_ipv4_only_tunnel_network
     compose_up
     reconcile_and_wait
     expected_tunnels="$(resolve_expected_tunnels)"

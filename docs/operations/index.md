@@ -90,11 +90,12 @@ git pull
 scripts/deploy.sh
 ```
 
-`deploy.sh` refuses to run from a dirty worktree or from a checkout that is behind or
+`deploy.sh` refuses to run on a Docker Engine older than 27.0, from a dirty worktree, or from a checkout that is behind or
 diverged from `origin/main`, stamps the revision it is building into every image
 (`GIT_REVISION`, so a deploy that silently did not happen can be detected
 afterwards), builds `local/shadowsocks-server` from the repo root (compose does not
-build it — the reconciler spawns it at runtime), runs `docker compose up -d --build`,
+build it — the reconciler spawns it at runtime), takes the stack down first if the tunnel network has no IPv6 (see
+below), runs `docker compose up -d --build`,
 blocks on `postern reconcile --wait`, asks the portal which tunnel containers should exist, and finally runs `scripts/verify-deploy.py --tunnels --expected-tunnels-from -` — exiting non-zero if anything is stale or if the tunnels are not the set the enabled connections call for.
 
 Escape hatches, all deliberately explicit: `--allow-dirty`, `--allow-behind`,
@@ -116,6 +117,13 @@ recreates them seconds later. Every tunnel drops briefly. Path tokens are unchan
 so client configs stay valid.
 ```
 
+The tunnel network (`shadowsocks`, or your `SHADOWSOCKS_NETWORK`) is created with IPv6. A deployment whose network
+was created without it needs the network recreated once, and Compose cannot do that while tunnel containers hold it.
+`deploy.sh` then runs `docker compose down` before `compose up`: the portal removes its tunnel containers as it stops,
+and the portal and every tunnel stay down until `compose up` finishes. If the network is still there after the down,
+`deploy.sh` stops and names the containers holding it (another deployment sharing the network, or tunnels a failed
+shutdown left); stop or remove them and run it again.
+
 Under `compose.cert.yaml`, nginx and mta wait on the provisioner's healthcheck. A
 provisioner that cannot reach its DNS provider blocks startup rather than degrading,
 and `deploy.sh` will sit in `compose up` until it resolves. `deploy.sh` prints this
@@ -135,6 +143,14 @@ export GIT_REVISION
 # Rebuild the per-connection tunnel image. Compose does NOT build this one --
 # the reconciler spawns it at runtime.
 docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t local/shadowsocks-server .
+
+# A tunnel network created without IPv6 must be recreated, and compose cannot while
+# tunnel containers hold it. `down` stops the portal, which removes them; compose
+# then removes the network. Use your SHADOWSOCKS_NETWORK in place of `shadowsocks`.
+if [[ "$(docker network inspect --format '{{.EnableIPv6}}' shadowsocks)" == false ]]; then
+    docker compose down
+    docker network inspect shadowsocks  # must fail: No such network
+fi
 
 # Rebuild and restart the rest of the stack
 docker compose up -d --build

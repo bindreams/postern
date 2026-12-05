@@ -121,6 +121,28 @@ provisioner that cannot reach its DNS provider blocks startup rather than degrad
 and `deploy.sh` will sit in `compose up` until it resolves. `deploy.sh` prints this
 notice up front whenever the provisioner is in the active profile set.
 
+### Upgrading to a tunnel network with IPv6
+
+Postern creates the `shadowsocks` network with IPv6. A deployment whose network was created before that must recreate it
+once: Compose cannot recreate a network while the reconciler's `ss-*` containers are attached, so a plain `deploy.sh` on
+such a host stops nginx and fails. Nothing is lost. Recreate it by hand (use your `SHADOWSOCKS_NETWORK` in place of
+`shadowsocks`); the portal and every tunnel are down from the `down` until `deploy.sh` finishes:
+
+```bash
+docker compose down
+docker network inspect shadowsocks   # must fail: the network is gone
+scripts/deploy.sh
+docker network inspect --format '{{.EnableIPv6}}' shadowsocks   # must print true
+```
+
+If `docker network inspect shadowsocks` still succeeds after the `down`, containers are still attached to it; list them
+with `docker network inspect --format '{{range .Containers}}{{.Name}} {{end}}' shadowsocks`. `ss-*` containers the
+portal did not remove during its shutdown are this deployment's when their `postern.instance` label is your
+[instance id](#instance-identity); remove those with
+`docker rm -f $(docker ps -aq --filter label=postern.managed=true --filter label=postern.instance=<id>)` and check again.
+Deployments that share the network (the default for co-located deployments) hold it too: take each of them down the
+same way, then deploy each one.
+
 ### Deploying by hand
 
 The same sequence, spelled out, for debugging or a host without `deploy.sh`:

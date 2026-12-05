@@ -174,6 +174,7 @@ networks:
   e2e-shadowsocks-edge:
     name: e2e-shadowsocks-edge
     driver: bridge
+    enable_ipv6: true
 
 volumes:
   postern-e2e-edge-data:

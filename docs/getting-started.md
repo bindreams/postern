@@ -4,7 +4,7 @@ This page takes you from an empty server to a verified working tunnel: install t
 
 ## What you need
 
-- **A Linux host with Docker Engine and Docker Compose v2.** Postern runs as a single-host Compose stack.
+- **A Linux host with Docker Engine 27.0 or newer and Docker Compose v2.** Postern runs as a single-host Compose stack. See [deployment](deployment/index.md) for why.
 
 - **Python 3.9 or newer on the host.** `scripts/verify-deploy.py` (the post-deploy gate) uses only the standard library, but it needs an interpreter. Every supported distribution ships one.
 

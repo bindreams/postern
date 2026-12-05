@@ -133,6 +133,23 @@ def ALL_COMPOSE_FILES() -> list[Path]:
     return PRODUCTION_COMPOSE_FILES() + E2E_COMPOSE_FILES()
 
 
+# The `-f` chains a deployment or an e2e suite actually runs, repo-relative.
+PRODUCTION_CHAINS = [
+    ["compose.yaml"],
+    ["compose.yaml", "compose.cert.yaml"],
+    ["compose.yaml", "compose.gateway.yaml"],
+    ["compose.yaml", "compose.edge.yaml"],
+    ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml"],
+    ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml", "compose.edge.yaml"],
+]
+E2E_CHAINS = [
+    ["portal/tests/e2e/e2e.compose.yaml"],
+    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta.compose.yaml"],
+    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta-real.compose.yaml"],
+    ["portal/tests/e2e/e2e-edge.compose.yaml"],
+]
+
+
 def load_compose(path: Path) -> dict:
     """Parse a Docker Compose YAML file into a plain dict.
 

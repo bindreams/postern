@@ -12,6 +12,7 @@ Each test is auto-marked `e2e` by conftest. Run with:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import subprocess
 import time
@@ -29,6 +30,7 @@ from ._helpers import (
     docker_inspect,
     get_container_id,
     query_db,
+    run,
     run_sleeper,
     trigger_reconcile,
     postern_cli,
@@ -486,6 +488,39 @@ def test_created_container_carries_correct_instance_label(fresh_user, fresh_conn
         check=True,
     )
     assert result.stdout.strip() == PROJECT
+
+
+def _ipv6_default_gateways(name: str) -> set[str]:
+    """Next hops of the container's IPv6 default routes, read from its own network namespace.
+
+    /proc/net/ipv6_route columns: dest, dest prefix length, src, src prefix length, next hop, metric, refcount, use,
+    flags, device (addresses as 32 hex digits). The kernel's catch-all `unreachable ::/0 dev lo` row is not a route out.
+    """
+    table = run(["docker", "exec", name, "cat", "/proc/net/ipv6_route"]).stdout
+    gateways = set()
+    for row in table.splitlines():
+        dest, dest_len, _, _, next_hop, *_, device = row.split()
+        if int(dest, 16) == 0 and int(dest_len, 16) == 0 and device != "lo":
+            gateways.add(str(ipaddress.IPv6Address(int(next_hop, 16))))
+    return gateways
+
+
+def test_created_container_has_an_ipv6_address_and_default_route(fresh_user, fresh_connection):
+    """A tunnel container needs an IPv6 address and an IPv6 default route, or every IPv6 destination a client
+    sends through it fails."""
+    email = "ipv6route@postern.test"
+    fresh_user("IPv6 Route", email)
+    _, token = fresh_connection(email, "ipv6-check")
+    name = f"ss-{token}"
+
+    endpoints = json.loads(docker_inspect(name, "{{json .NetworkSettings.Networks}}"))
+    assert len(endpoints) == 1, f"{name} is on {sorted(endpoints)}, expected only the shadowsocks network"
+    (network, endpoint), = endpoints.items()
+    assert endpoint["GlobalIPv6Address"], f"{name} has no IPv6 address on {network}"
+    gateway = endpoint["IPv6Gateway"]
+    assert gateway, f"{network} has no IPv6 gateway"
+    routes = _ipv6_default_gateways(name)
+    assert routes == {gateway}, f"{name}'s IPv6 default routes go via {routes}, not {network}'s gateway {gateway}"
 
 
 def test_reconciler_removes_orphan(e2e_stack):

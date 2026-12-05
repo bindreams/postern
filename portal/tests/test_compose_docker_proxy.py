@@ -18,7 +18,9 @@ from postern.settings import Settings
 
 from ._compose import (
     ALL_COMPOSE_FILES,
+    E2E_CHAINS,
     E2E_COMPOSE_DIR,
+    PRODUCTION_CHAINS,
     PRODUCTION_COMPOSE_FILES,
     REPO_ROOT,
     load_compose,
@@ -186,17 +188,7 @@ def test_the_production_default_image_is_the_settings_default():
 _SCRUBBED = {f.upper()
              for f in Settings.model_fields
              } | {"COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "GIT_REVISION"}
-_CHAINS = [
-    ["compose.yaml"],
-    ["compose.yaml", "compose.cert.yaml"],
-    ["compose.yaml", "compose.gateway.yaml"],
-    ["compose.yaml", "compose.edge.yaml"],
-    ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml", "compose.edge.yaml"],
-    ["portal/tests/e2e/e2e.compose.yaml"],
-    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta.compose.yaml"],
-    ["portal/tests/e2e/e2e.compose.yaml", "portal/tests/e2e/e2e-mta-real.compose.yaml"],
-    ["portal/tests/e2e/e2e-edge.compose.yaml"],
-]
+_CHAINS = [*PRODUCTION_CHAINS, *E2E_CHAINS]
 _NEEDED = {
     "SECRET_KEY": "x", "POSTERN_E2E_TLS_DIR": "/tmp/tls", "POSTERN_E2E_EDGE_CLIENT_CA_DIR": "/tmp/ca",
     "MTA_TEST_DOMAIN": "postern.test", "MTA_TEST_ADMIN_EMAIL": "a@postern.test", "MTA_TEST_DNS_PROVIDER": "none",

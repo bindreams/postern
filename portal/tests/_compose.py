@@ -139,6 +139,7 @@ PRODUCTION_CHAINS = [
     ["compose.yaml", "compose.cert.yaml"],
     ["compose.yaml", "compose.gateway.yaml"],
     ["compose.yaml", "compose.edge.yaml"],
+    ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml"],
     ["compose.yaml", "compose.cert.yaml", "compose.gateway.yaml", "compose.edge.yaml"],
 ]
 E2E_CHAINS = [

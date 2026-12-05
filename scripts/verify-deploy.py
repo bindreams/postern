@@ -157,6 +157,7 @@ def git_revision(repo: Path) -> str:
 MANAGED_FILTER = "label=postern.managed=true"
 INSTANCE_LABEL = "postern.instance"
 DEFAULT_SS_IMAGE = "local/shadowsocks-server"
+DEFAULT_SS_NETWORK = "shadowsocks"
 # `docker compose run` leftovers carry the project AND service labels. Including
 # them would shadow the real container in the service lookup, or be reported as
 # an orphan.
@@ -306,6 +307,14 @@ def resolve_ss_image(config: dict, flag: str) -> str:
     if flag:
         return flag
     return _portal_env(config).get("SHADOWSOCKS_IMAGE") or DEFAULT_SS_IMAGE
+
+
+def resolve_tunnel_network(config: dict) -> str:
+    """The name of the network the portal attaches tunnels to: its compose-resolved SHADOWSOCKS_NETWORK, which
+    compose.yaml also gives the network itself, else the portal's default. An empty value is a value, as in Settings.
+    """
+    network = _portal_env(config).get("SHADOWSOCKS_NETWORK")
+    return DEFAULT_SS_NETWORK if network is None else network
 
 
 # The only instance ids the portal and the docker-proxy accept; stated again here because this script imports nothing
@@ -1135,6 +1144,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "line, the variables compose passes to a service that are exported in this shell and change "
         "what compose resolves (names only), then exit."
     )
+    parser.add_argument(
+        "--print-tunnel-network",
+        action="store_true",
+        help="Read `docker compose config --format json` on stdin, print the name of the network the portal "
+        "attaches tunnels to, and exit."
+    )
     parser.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON")
     parser.add_argument(
         "--project-dir",
@@ -1189,6 +1204,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     return parser.parse_args(list(argv))
 
 
+def _stdin_compose_config(flag: str) -> dict:
+    """Compose config JSON from stdin, shape-checked. Raises CollectError naming `flag` when there is none."""
+    # sys.stdin is None with fd 0 closed (see read_expected_tunnels).
+    if sys.stdin is None:
+        raise CollectError(f"{flag} needs compose config JSON on stdin: stdin is closed")
+    try:
+        config = json.loads(sys.stdin.read())
+    except (OSError, ValueError) as exc:
+        raise CollectError(f"{flag} needs compose config JSON on stdin: {exc}") from exc
+    return validate_compose_config(config)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
@@ -1201,25 +1228,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.print_shell_overrides:
-        # sys.stdin is None with fd 0 closed (see read_expected_tunnels).
-        if sys.stdin is None:
-            print(
-                "verify-deploy: --print-shell-overrides needs compose config JSON on stdin: stdin is closed",
-                file=sys.stderr,
-            )
-            return 2
         try:
-            config = json.loads(sys.stdin.read())
-        except (OSError, ValueError) as exc:
-            print(f"verify-deploy: --print-shell-overrides needs compose config JSON on stdin: {exc}", file=sys.stderr)
-            return 2
-        try:
-            names = shell_overrides(validate_compose_config(config), os.environ, run_command, args.project_dir)
+            config = _stdin_compose_config("--print-shell-overrides")
+            names = shell_overrides(config, os.environ, run_command, args.project_dir)
         except CollectError as exc:
             print(f"verify-deploy: {exc}", file=sys.stderr)
             return 2
         for name in names:
             print(name)
+        return 0
+
+    if args.print_tunnel_network:
+        try:
+            network = resolve_tunnel_network(_stdin_compose_config("--print-tunnel-network"))
+        except CollectError as exc:
+            print(f"verify-deploy: {exc}", file=sys.stderr)
+            return 2
+        print(network)
         return 0
 
     if args.expected_tunnels_from is not None and not args.tunnels:

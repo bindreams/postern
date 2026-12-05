@@ -14,7 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from ._compose import compose_project, load_verify_deploy, run_compose_config, scrubbed_names
+from postern.settings import Settings
+
+from ._compose import (
+    PRODUCTION_CHAINS,
+    compose_project,
+    load_verify_deploy,
+    resolve_compose,
+    run_compose_config,
+    scrubbed_names,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "verify-deploy.py"
@@ -1243,6 +1252,64 @@ def test_print_shell_overrides_rejects_unparseable_input(monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
     assert vd.main(["--print-shell-overrides"]) == 2
     assert "verify-deploy:" in capsys.readouterr().err
+
+
+# Tunnel network name --------------------------------------------------------------------------------------------------
+_SETTINGS_NETWORK_DEFAULT = Settings.model_fields["shadowsocks_network"].default
+
+
+@pytest.mark.parametrize(
+    "portal, expected",
+    [
+        ({"environment": {"SHADOWSOCKS_NETWORK": "ss-net"}}, "ss-net"),
+        ({"environment": ["SHADOWSOCKS_NETWORK=ss-net"]}, "ss-net"),
+        ({"environment": {"shadowsocks_network": "ss-net"}}, "ss-net"),  # Settings matches names case-insensitively
+        ({"environment": {}}, _SETTINGS_NETWORK_DEFAULT),
+        ({"environment": {"SHADOWSOCKS_NETWORK": None}}, _SETTINGS_NETWORK_DEFAULT),  # passthrough compose left unset
+        ({"environment": ["SHADOWSOCKS_NETWORK"]}, _SETTINGS_NETWORK_DEFAULT),
+        ({"environment": {"SHADOWSOCKS_NETWORK": ""}}, ""),  # Settings keeps an empty value: a value, not unset
+        (None, _SETTINGS_NETWORK_DEFAULT),
+    ],
+)
+def test_the_tunnel_network_is_the_one_the_portal_is_given(portal, expected):
+    config = {"services": {} if portal is None else {"portal": portal}}
+    assert vd.resolve_tunnel_network(config) == expected
+
+
+def test_print_tunnel_network_prints_the_name(monkeypatch, capsys):
+    config = {"services": {"portal": {"environment": {"SHADOWSOCKS_NETWORK": "ss-net"}}}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(config)))
+    assert vd.main(["--print-tunnel-network"]) == 0
+    assert capsys.readouterr().out == "ss-net\n"
+
+
+@pytest.mark.parametrize("config", _MALFORMED_CONFIGS.values(), ids=_MALFORMED_CONFIGS.keys())
+def test_print_tunnel_network_exits_two_with_a_message_on_a_config_of_an_unexpected_shape(config, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(config)))
+    assert vd.main(["--print-tunnel-network"]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.startswith("verify-deploy: compose config: ") and "Traceback" not in out.err
+
+
+@pytest.mark.parametrize("stdin", [None, io.StringIO("not json")], ids=["closed", "not json"])
+def test_print_tunnel_network_exits_two_without_a_usable_config(stdin, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", stdin)
+    assert vd.main(["--print-tunnel-network"]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "--print-tunnel-network needs compose config JSON on stdin" in out.err and "Traceback" not in out.err
+
+
+@pytest.mark.compose_cli
+@pytest.mark.parametrize("files", PRODUCTION_CHAINS, ids=["+".join(files) for files in PRODUCTION_CHAINS])
+@pytest.mark.parametrize("dotenv", [{}, {"SHADOWSOCKS_NETWORK": "ss-renamed"}], ids=["default", "renamed"])
+def test_the_tunnel_network_is_the_network_compose_creates(tmp_path, files, dotenv):
+    """deploy.sh inspects this name before `compose up`: it must be the network compose.yaml creates for tunnels."""
+    project = compose_project(tmp_path, files, {"SECRET_KEY": "k", "DOMAIN": "postern.test", **dotenv})
+    config = resolve_compose(project, files, {"COMPOSE_PROFILES": "with-mta,with-cert-renewal,with-edge"})
+    assert vd.resolve_tunnel_network(config) == config["networks"]["shadowsocks"]["name"]
+    assert config["networks"]["shadowsocks"]["name"] == dotenv.get("SHADOWSOCKS_NETWORK", "shadowsocks")
 
 
 # Instance resolution --------------------------------------------------------------------------------------------------

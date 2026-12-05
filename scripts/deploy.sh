@@ -188,7 +188,8 @@ check_docker_engine() {
 
 # Compose recreates a network whose definition changed. It stops the stack first, and fails if anything outside the
 # stack is attached, such as the reconciler's ss-* containers. Whether one is attached can change at any moment, so any
-# recreate is refused: doing it by hand takes the portal and every tunnel down.
+# recreate is refused: doing it by hand takes the portal and every tunnel down. A tunnel network Compose keeps despite
+# its definition (one with no definition hash) shows no recreate here; run_verification's gate fails it.
 check_network_recreates() {
     local networks
     if ! networks="$(python3 scripts/verify-deploy.py --print-recreated-networks)"; then

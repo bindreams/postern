@@ -127,9 +127,12 @@ notice up front whenever the provisioner is in the active profile set.
 Compose recreates a network whose definition changed, as the tunnel network's did when it gained IPv6. It stops the
 stack first, then fails if anything outside the stack is attached to the network, such as tunnel containers, and leaves
 the stack stopped. So `deploy.sh` asks Compose for its plan (`docker compose up -d --build --dry-run`) and refuses,
-before it builds or stops anything, when the plan recreates a network. Recreate it by hand. The refused run has already
-fetched and checked this checkout, so build the images next, while the old stack still serves; `deploy.sh` then
-rebuilds them from cache. The portal and every tunnel are down from `docker compose down` until `deploy.sh` finishes:
+before it builds or stops anything, when the plan recreates a network. Compose keeps a network whatever its new
+definition asks when an older Compose created it without a definition hash, or when Compose is older than 2.31, so the
+plan shows nothing for it; `verify-deploy.py` then fails the deploy when that network is the tunnel network and has no
+IPv6. Recreate it by hand. The refused or failed run has already fetched and checked this checkout, so build the images
+next, while the old stack still serves; `deploy.sh` then rebuilds them from cache. The portal and every tunnel are down
+from `docker compose down` until `deploy.sh` finishes:
 
 ```bash
 # Build everything deploy.sh builds, as it builds it. Use your SHADOWSOCKS_IMAGE in place of local/shadowsocks-server.
@@ -138,10 +141,10 @@ export GIT_REVISION
 docker compose build
 docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REVISION" -t local/shadowsocks-server .
 
-# The outage starts here. Use each network the refusal named in place of `shadowsocks`.
+# The outage starts here. Use each network deploy.sh or verify-deploy.py named in place of `shadowsocks`.
 docker compose down
 docker network inspect shadowsocks  # must fail: No such network
-scripts/deploy.sh --no-fetch  # the refused run already fetched
+scripts/deploy.sh --no-fetch  # the first run already fetched
 ```
 
 `docker compose down` stops the portal, which removes its tunnel containers, then removes the stack's networks. If a
@@ -167,7 +170,7 @@ docker build --pull -f shadowsocks/Dockerfile --build-arg GIT_REVISION="$GIT_REV
 
 # A network Compose would recreate must be recreated by hand first: see "Recreating a
 # network" above.
-docker compose up -d --build --dry-run  # must print no "Network ... Removing" line
+docker compose up -d --build --dry-run  # must print no "Network ... Removing" or "Network ... Removed" line
 
 # Rebuild and restart the rest of the stack
 docker compose up -d --build
@@ -190,7 +193,7 @@ scripts/verify-deploy.py --tunnels --expected-tunnels-from - <<<"$expected_tunne
 
 The [shadowsocks image](https://github.com/bindreams/postern/blob/main/shadowsocks/Dockerfile) must be built from the repo root (it copies from `external/`); `docker build ./shadowsocks/` fails. After a rebuild, the reconciler detects the changed image ID and recreates each tunnel container — path tokens are unchanged, so client configs stay valid; each tunnel just drops briefly.
 
-`scripts/verify-deploy.py` is the gate. For every Compose service it asserts a container exists, is running, is not `unhealthy`, and is on the image its tag currently points at — and, for images this repo builds, carries `org.opencontainers.image.revision` equal to the checkout's `HEAD`. It also reports orphan containers and the tunnel image's revision. It runs on the host and needs nothing but Docker; it deliberately does not go through the portal, because a portal that failed to deploy cannot be trusted to report that it failed to deploy.
+`scripts/verify-deploy.py` is the gate. For every Compose service it asserts a container exists, is running, is not `unhealthy`, and is on the image its tag currently points at — and, for images this repo builds, carries `org.opencontainers.image.revision` equal to the checkout's `HEAD`. It also reports orphan containers and the tunnel image's revision, and fails when the tunnel network has no IPv6. It runs on the host and needs nothing but Docker; it deliberately does not go through the portal, because a portal that failed to deploy cannot be trusted to report that it failed to deploy.
 
 With `--expected-tunnels-from FILE` (`-` for stdin) it also asserts that this deployment's `ss-*` containers are exactly the ones its enabled connections call for, naming any that are missing and any that should have been removed. The list comes from `postern connection tunnels` and is passed *in* rather than looked up: the gate never talks to the portal, because a portal that failed to deploy cannot be trusted to report that it failed to deploy. Without the flag, zero tunnel containers is reported as a SKIP — it cannot be told apart from a deployment that has no connections. The flag is only sound after a completed reconcile pass, which is why `deploy.sh` passes it and a bare hand-run does not have to.
 

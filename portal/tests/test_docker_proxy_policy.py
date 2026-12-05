@@ -21,7 +21,6 @@ portal-versus-gate half needs no Docker and always runs.
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import threading
@@ -39,7 +38,7 @@ from postern import reconciler
 from postern.models import Connection
 from postern.settings import Settings
 
-from ._compose import REPO_ROOT
+from ._compose import REPO_ROOT, require_docker_daemon
 from .test_verify_deploy import vd  # the one loader of scripts/verify-deploy.py
 
 PROXY_DIR = REPO_ROOT / "docker-proxy"
@@ -201,33 +200,6 @@ def test_the_recording_covers_every_request_the_reconciler_sends(fake_daemon: Fa
     assert len(queries) == 2, "expected the label-scoped list and the name-filtered read"
 
 
-def _in_ci() -> bool:
-    """CI systems set `$CI` to `true`, `1` or similar; only unset, empty, `0` and `false` mean a developer machine."""
-    return os.environ.get("CI", "").lower() not in ("", "0", "false")
-
-
-def _require_docker_daemon() -> None:
-    """Skip the harness when the docker CLI says it cannot reach a daemon. Never skip on elapsed time: a CLI that does
-    not answer within the bound fails, as does any missing daemon in CI (the workflow provisions one)."""
-    try:
-        # Failure bound on a child process (the CLI against an unreachable remote host can hang), below pyproject's
-        # `timeout = 30`.
-        info = subprocess.run(["docker", "info"], capture_output=True, text=True, check=False, timeout=10)
-    except subprocess.TimeoutExpired:
-        pytest.fail("`docker info` did not answer within 10 s: cannot tell whether a Docker daemon is reachable")
-    except OSError as exc:
-        reason = f"the docker CLI cannot be run ({exc})"
-    else:
-        if info.returncode == 0:
-            return
-        lines = info.stderr.strip().splitlines()
-        reason = f"`docker info` exited {info.returncode}: {lines[-1] if lines else 'no message'}"
-    message = f"no reachable Docker daemon: {reason} (the Lua policy suite runs in the pinned HAProxy image)"
-    if _in_ci():
-        pytest.fail(message)
-    pytest.skip(message)
-
-
 def _base_image() -> str:
     dockerfile = (PROXY_DIR / "Dockerfile").read_text(encoding="utf-8")
     match = re.search(r"^FROM\s+(\S+)", dockerfile, re.M)
@@ -293,7 +265,7 @@ def _run_lua_suite(wire: str, settings: Settings) -> LuaRun:
 @pytest.fixture(scope="module")
 def lua_suite() -> LuaRun:
     """One run of the Lua suite, shared by the tests below."""
-    _require_docker_daemon()
+    require_docker_daemon("the Lua policy suite runs in the pinned HAProxy image")
     settings = _settings()
     with _serve() as daemon:
         return _run_lua_suite(_wire_tsv(_record_reconciler(daemon, settings)), settings)

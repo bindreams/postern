@@ -398,6 +398,8 @@ networks:
   shadowsocks:
     name: *shadowsocks_network
     driver: bridge
+    # Tunnels reach IPv6 destinations: Docker >= 27 gives the network a ULA /64 and NATs it outbound.
+    enable_ipv6: true
   mta-submit:
     name: mta-submit
     internal: true

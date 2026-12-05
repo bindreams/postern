@@ -61,6 +61,10 @@ esac
 # has no output of its own to fake) without special-casing it here.
 DOCKER_SHIM = r"""#!/usr/bin/env bash
 printf 'docker|%s|%s\n' "$PWD" "$*" >> "$DEPLOY_TEST_LOG"
+if [[ "$1" == "version" ]]; then
+    printf '%s\n' "${FAKE_DOCKER_ENGINE_VERSION-29.1.3}"
+    exit 0
+fi
 if [[ "$1 ${2:-} ${3:-}" == "compose config --services" ]]; then
     printf '%s\n' ${FAKE_COMPOSE_SERVICES:-nginx portal docker-proxy}
     exit 0
@@ -109,6 +113,12 @@ if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-shell-overrides" ]]; then
     cat > /dev/null
     printf '%s\n' ${FAKE_SHELL_OVERRIDES:-}
     exit "${FAKE_SHELL_OVERRIDES_RC:-0}"
+fi
+if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --print-recreated-networks" ]]; then
+    if [[ -n "${FAKE_RECREATED_NETWORKS:-}" ]]; then
+        printf '%s\n' ${FAKE_RECREATED_NETWORKS}
+    fi
+    exit "${FAKE_RECREATED_NETWORKS_RC:-0}"
 fi
 if [[ "$1 ${2:-}" == "scripts/verify-deploy.py --tunnels" ]]; then
     printf 'python3-stdin|%s|%s\n' "$PWD" "$(tr '\n' ' ')" >> "$DEPLOY_TEST_LOG"
@@ -234,6 +244,44 @@ def test_help_exits_zero_and_touches_nothing(tmp_path):
     proc, calls = _run(tmp_path, "--help")
     assert proc.returncode == 0
     assert calls == []
+
+
+# Docker Engine version ================================================================================================
+@pytest.mark.parametrize(
+    "version, accepted",
+    [
+        ("26.1.4", False),
+        ("26.99.0", False),
+        ("20.10.24", False),
+        ("3.0.0", False),  # a string compare would put "3" after "27"
+        ("27.0.0", True),
+        ("27.0.0-rc.1", True),
+        ("29.1.3", True),
+        ("100.0.0", True),  # ...and "100" before "27"
+    ],
+)
+def test_the_docker_engine_floor_is_27(tmp_path, version, accepted):
+    """An engine before 27.0 fails at tunnel-network creation, after the stack has stopped."""
+    proc, calls = _run(tmp_path, FAKE_DOCKER_ENGINE_VERSION=version)
+    if accepted:
+        assert proc.returncode == 0, proc.stderr
+        return
+    assert proc.returncode != 0
+    assert f"{version}" in proc.stderr and "27.0" in proc.stderr
+    assert [a for a in _args_of(calls, "docker") if not a.startswith("version ")] == []
+
+
+def test_an_unreadable_docker_engine_version_is_refused(tmp_path):
+    proc, calls = _run(tmp_path, FAKE_DOCKER_ENGINE_VERSION="dev")
+    assert proc.returncode != 0
+    assert "'dev'" in proc.stderr and "27.0" in proc.stderr
+    assert [a for a in _args_of(calls, "docker") if not a.startswith("version ")] == []
+
+
+def test_the_engine_version_is_the_servers(tmp_path):
+    """The client and the daemon can differ; the daemon creates the network."""
+    _proc, calls = _run(tmp_path)
+    assert "version --format {{.Server.Version}}" in _args_of(calls, "docker")
 
 
 def test_deploy_script_is_executable():
@@ -451,6 +499,51 @@ def test_a_failed_reconcile_stops_before_verification(tmp_path):
     assert not any(a.startswith("scripts/verify-deploy.py --tunnels") for a in _args_of(calls, "python3"))
 
 
+# Networks compose would recreate ======================================================================================
+RECREATES = {"FAKE_RECREATED_NETWORKS": "shadowsocks"}
+
+
+def _built_or_stopped(calls) -> list[str]:
+    """Docker calls that build an image or change a container or network."""
+    return [
+        a for a in _args_of(calls, "docker") if a.startswith((
+            "build ", "compose build", "compose run", "compose up", "compose down", "compose stop", "compose rm",
+            "stop", "rm", "network rm", "network disconnect", "container"
+        ))
+    ]
+
+
+def test_a_deploy_that_recreates_a_network_is_refused_before_anything_is_built_or_stopped(tmp_path):
+    proc, calls = _run(tmp_path, **RECREATES)
+    assert proc.returncode != 0
+    assert "aborted at line" not in proc.stderr, "a refusal with its own message, not the ERR trap"
+    assert _built_or_stopped(calls) == []
+
+
+def test_the_refusal_names_the_networks_what_goes_down_and_where_the_steps_are(tmp_path):
+    proc, _calls = _run(tmp_path, FAKE_RECREATED_NETWORKS="shadowsocks mta-submit")
+    assert "shadowsocks" in proc.stderr and "mta-submit" in proc.stderr
+    assert "every tunnel" in proc.stderr and "portal" in proc.stderr
+    assert '"Recreating a network" in docs/operations/index.md' in proc.stderr
+
+
+def test_a_deploy_that_recreates_no_network_runs_after_asking_before_any_build(tmp_path):
+    proc, calls = _run(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "Deploy complete" in proc.stdout
+    all_calls = [(name, args) for name, _cwd, args in calls]
+    asked = all_calls.index(("python3", "scripts/verify-deploy.py --print-recreated-networks"))
+    first_build = next(i for i, (n, a) in enumerate(all_calls) if n == "docker" and "build" in a)
+    assert asked < first_build
+
+
+def test_an_unreadable_plan_stops_the_deploy_before_anything_is_built(tmp_path):
+    proc, calls = _run(tmp_path, FAKE_RECREATED_NETWORKS_RC="2")
+    assert proc.returncode != 0
+    assert "compose's plan" in proc.stderr and "aborted at line" not in proc.stderr
+    assert _built_or_stopped(calls) == []
+
+
 # Operator notices =====================================================================================================
 def test_warns_that_every_tunnel_drops(tmp_path):
     proc, _calls = _run(tmp_path)
@@ -482,6 +575,15 @@ def test_warns_by_name_when_the_shell_exports_a_variable_compose_passes_through(
     tools = [a for _n, _c, a in calls]
     warned_at = next(i for i, a in enumerate(tools) if a.endswith("--print-shell-overrides"))
     assert warned_at < next(i for i, a in enumerate(tools) if a.startswith("compose build"))
+
+
+def test_the_override_warning_comes_before_the_network_refusal(tmp_path):
+    """An exported SHADOWSOCKS_NETWORK changes which network the refusal names; the operator needs to see why."""
+    proc, _calls = _run(tmp_path, FAKE_SHELL_OVERRIDES="SHADOWSOCKS_NETWORK", **RECREATES)
+    assert proc.returncode != 0
+    warned = proc.stderr.find("exported in this shell, overriding .env or its default: SHADOWSOCKS_NETWORK")
+    assert warned != -1, proc.stderr
+    assert warned < proc.stderr.index("would recreate")
 
 
 def test_no_override_warning_when_the_shell_exports_nothing_compose_passes_through(tmp_path):

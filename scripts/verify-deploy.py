@@ -731,6 +731,45 @@ def collect(run: Runner, project_dir: Path, ss_image_flag: str = "", *, tunnels:
     )
 
 
+# Networks a deploy would recreate =====================================================================================
+# deploy.sh's `docker compose up -d --build`, planned only. Compose writes the plan to stderr, one JSON event per line.
+PLAN_ARGV = ("docker", "compose", "--progress", "json", "up", "-d", "--build", "--dry-run")
+
+
+def plan_recreated_networks(plan: str) -> list[str]:
+    """The networks a compose `--progress json` plan removes to recreate them, sorted.
+
+    Raises CollectError when the plan holds no events: text compose did not write as events could hide a removal.
+    """
+    networks: set[str] = set()
+    events = 0
+    for line in plan.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # compose's own warnings stay plain text
+        if not (isinstance(event, dict) and isinstance(event.get("id"), str) and isinstance(event.get("text"), str)):
+            continue
+        events += 1
+        kind, _, name = event["id"].partition(" ")
+        if kind == "Network" and event["text"] in ("Removing", "Removed"):
+            networks.add(name)
+    if not events:
+        raise CollectError(
+            "docker compose up --dry-run printed no plan events (Postern needs Docker Compose 2.29 or newer); "
+            f"it printed: {plan.strip() or 'nothing'}"
+        )
+    return sorted(networks)
+
+
+def recreated_networks(run: Runner, project_dir: Path) -> list[str]:
+    """The networks `docker compose up -d --build` in `project_dir` would remove and recreate. Raises CollectError."""
+    result = run(PLAN_ARGV, project_dir)
+    if result.returncode != 0:
+        raise CollectError(f"docker compose up --dry-run failed: {result.stderr.strip()}")
+    return plan_recreated_networks(result.stderr)
+
+
 # Evaluation ===========================================================================================================
 # Fix hints must be copy-pasteable and must actually fix the thing.
 #
@@ -1122,18 +1161,25 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         prog="verify-deploy.py",
         description="Assert every running container is on an image built from this checkout.",
     )
-    parser.add_argument(
+    print_modes = parser.add_mutually_exclusive_group()
+    print_modes.add_argument(
         "--print-revision",
         action="store_true",
         help="Print the revision a build from --repo would carry, and exit. Export this "
         "as GIT_REVISION before building so both halves agree.",
     )
-    parser.add_argument(
+    print_modes.add_argument(
         "--print-shell-overrides",
         action="store_true",
         help="Read `docker compose config --no-interpolate --format json` on stdin and print, one per "
         "line, the variables compose passes to a service that are exported in this shell and change "
         "what compose resolves (names only), then exit."
+    )
+    print_modes.add_argument(
+        "--print-recreated-networks",
+        action="store_true",
+        help="Ask compose to plan `up -d --build` in --project-dir (`--dry-run`), print, one per line, the networks "
+        "it would remove and recreate, and exit."
     )
     parser.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON")
     parser.add_argument(
@@ -1189,6 +1235,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     return parser.parse_args(list(argv))
 
 
+def _stdin_compose_config(flag: str) -> dict:
+    """Compose config JSON from stdin, shape-checked. Raises CollectError naming `flag` when there is none."""
+    # sys.stdin is None with fd 0 closed (see read_expected_tunnels).
+    if sys.stdin is None:
+        raise CollectError(f"{flag} needs compose config JSON on stdin: stdin is closed")
+    try:
+        config = json.loads(sys.stdin.read())
+    except (OSError, ValueError) as exc:
+        raise CollectError(f"{flag} needs compose config JSON on stdin: {exc}") from exc
+    return validate_compose_config(config)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
 
@@ -1201,25 +1259,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.print_shell_overrides:
-        # sys.stdin is None with fd 0 closed (see read_expected_tunnels).
-        if sys.stdin is None:
-            print(
-                "verify-deploy: --print-shell-overrides needs compose config JSON on stdin: stdin is closed",
-                file=sys.stderr,
-            )
-            return 2
         try:
-            config = json.loads(sys.stdin.read())
-        except (OSError, ValueError) as exc:
-            print(f"verify-deploy: --print-shell-overrides needs compose config JSON on stdin: {exc}", file=sys.stderr)
-            return 2
-        try:
-            names = shell_overrides(validate_compose_config(config), os.environ, run_command, args.project_dir)
+            config = _stdin_compose_config("--print-shell-overrides")
+            names = shell_overrides(config, os.environ, run_command, args.project_dir)
         except CollectError as exc:
             print(f"verify-deploy: {exc}", file=sys.stderr)
             return 2
         for name in names:
             print(name)
+        return 0
+
+    if args.print_recreated_networks:
+        try:
+            networks = recreated_networks(run_command, args.project_dir)
+        except CollectError as exc:
+            print(f"verify-deploy: {exc}", file=sys.stderr)
+            return 2
+        for network in networks:
+            print(network)
         return 0
 
     if args.expected_tunnels_from is not None and not args.tunnels:

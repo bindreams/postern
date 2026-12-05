@@ -9,12 +9,19 @@ import io
 import json
 import os
 import subprocess
+import uuid
 import sys
 from pathlib import Path
 
 import pytest
 
-from ._compose import compose_project, load_verify_deploy, run_compose_config, scrubbed_names
+from ._compose import (
+    compose_project,
+    load_verify_deploy,
+    require_docker_daemon,
+    run_compose_config,
+    scrubbed_names,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "verify-deploy.py"
@@ -1245,6 +1252,168 @@ def test_print_shell_overrides_rejects_unparseable_input(monkeypatch, capsys):
     assert "verify-deploy:" in capsys.readouterr().err
 
 
+# Networks a deploy would recreate -------------------------------------------------------------------------------------
+def _event(id_: str, text: str, status: str = "Working") -> str:
+    return json.dumps({"id": id_, "status": status, "text": text})
+
+
+# Compose 5.7.0's `--progress json` plan for `up -d --build --dry-run`, one event per line.
+_PLAN_RECREATE = [
+    _event("Container p-web-1", "Stopping"),
+    _event("Container p-web-1", "Stopped", "Done"),
+    _event("Network ss", "Removing"),
+    _event("Network ss", "Removed", "Done"),
+    _event("Network ss", "Creating"),
+    _event("Network ss", "Created", "Done"),
+    _event("Container p-web-1", "Starting"),
+    _event("Container p-web-1", "Started", "Done"),
+]
+_PLAN_CREATE = [
+    _event("Network ss", "Creating"),
+    _event("Network ss", "Created", "Done"),
+    _event("Container p-web-1", "Creating"),
+    _event("Container p-web-1", "Created", "Done"),
+]
+_PLAN_UNCHANGED = [_event("Image web", "Built", "Done"), _event("Container p-web-1", "Running", "Done")]
+
+
+@pytest.mark.parametrize(
+    "lines, expected",
+    [
+        (_PLAN_RECREATE, ["ss"]),
+        (_PLAN_CREATE, []),
+        (_PLAN_UNCHANGED, []),
+        (
+            [_event("Network b", "Removing"),
+             _event("Network a", "Removing"),
+             _event("Network b", "Removed")],
+            ["a", "b"],
+        ),
+        ([_event("Network ss", "Removed", "Done"), *_PLAN_UNCHANGED], ["ss"]),
+        # Compose's own warnings stay plain text under --progress json.
+        (["WARN[0000] a warning", *_PLAN_RECREATE, ""], ["ss"]),
+        ([_event("Container ss", "Removing"),
+          _event("Volume ss", "Removing"), *_PLAN_UNCHANGED], []),
+    ],
+    ids=["recreate", "create", "unchanged", "two", "removed only", "warnings", "not a network"],
+)
+def test_the_networks_a_plan_recreates(lines, expected):
+    assert vd.plan_recreated_networks("\n".join(lines)) == expected
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        "",
+        " Network ss Removing\n Network ss Removed\n Container p-web-1 Running\n",
+        '["Network ss", "Removing"]\n{"id": "Network ss"}\n',
+    ],
+    ids=["empty", "plain text", "no events"],
+)
+def test_a_plan_without_events_is_an_error(plan):
+    """A plan compose did not write as events could hide a removal."""
+    with pytest.raises(vd.CollectError, match="no plan"):
+        vd.plan_recreated_networks(plan)
+
+
+class _PlanRunner:
+    """Answers every call with `result`."""
+
+    def __init__(self, result):
+        self.result = result
+        self.calls: list[tuple[list[str], Path | None]] = []
+
+    def __call__(self, argv, cwd):
+        self.calls.append((list(argv), cwd))
+        return self.result
+
+
+def test_print_recreated_networks_plans_the_deploys_own_up(tmp_path, monkeypatch, capsys):
+    runner = _PlanRunner(vd.Completed(0, "", "\n".join(_PLAN_RECREATE)))
+    monkeypatch.setattr(vd, "run_command", runner)
+    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == "ss\n"
+    # deploy.sh's compose_up runs `docker compose up -d --build`.
+    assert runner.calls == [(["docker", "compose", "--progress", "json", "up", "-d", "--build", "--dry-run"], tmp_path)]
+
+
+def test_print_recreated_networks_prints_nothing_when_no_network_is_recreated(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(vd, "run_command", _PlanRunner(vd.Completed(0, "", "\n".join(_PLAN_UNCHANGED))))
+    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "result",
+    [vd.Completed(1, "", "unknown flag: --dry-run"),
+     vd.Completed(0, "", " Container p-web-1 Running")],
+    ids=["compose failed", "no events"],
+)
+def test_print_recreated_networks_exits_two_without_a_plan(tmp_path, monkeypatch, capsys, result):
+    monkeypatch.setattr(vd, "run_command", _PlanRunner(result))
+    assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.startswith("verify-deploy: ") and result.stderr.strip() in out.err
+
+
+# Real daemon: compose's own plan for the network definitions a deploy meets. Scratch images, never started: no pull,
+# no network. Containers attached from outside the project do not change the plan (measured by hand).
+_PLAN_NETWORKS = {
+    "ipv4": "",
+    "ipv6 by driver option": '    driver_opts:\n      com.docker.network.enable_ipv6: "true"\n',
+    "ipv6": "    enable_ipv6: true\n",
+}
+
+
+def _plan_project(directory: Path, name: str, network: str) -> None:
+    (directory / "idle").mkdir(exist_ok=True)
+    (directory / "idle" / "Dockerfile").write_text('FROM scratch\nCMD ["/never-started"]\n', encoding="utf-8")
+    (directory / "compose.yaml").write_text(
+        f"name: {name}\n"
+        "services:\n"
+        "  idle:\n"
+        "    build: ./idle\n"
+        f"    image: {name}-idle:test\n"
+        "    networks: [tunnels]\n"
+        "networks:\n"
+        "  tunnels:\n"
+        f"    name: {name}-tunnels\n"
+        "    driver: bridge\n" + _PLAN_NETWORKS[network],
+        encoding="utf-8",
+    )
+
+
+def _compose(directory: Path, *args: str) -> None:
+    # Failure bound on a child process, below pyproject's `timeout = 30`.
+    subprocess.run(["docker", "compose", *args], cwd=directory, check=True, capture_output=True, timeout=20)
+
+
+@pytest.mark.compose_daemon
+@pytest.mark.parametrize(
+    "deployed, deploying, recreated",
+    [
+        ("ipv4", "ipv6", True),
+        ("ipv6 by driver option", "ipv6", True),  # IPv6 already on, from another definition
+        ("ipv6", "ipv6", False),
+        (None, "ipv6", False),
+    ],
+    ids=["ipv4 to ipv6", "ipv6 by driver option to ipv6", "unchanged", "absent"],
+)
+def test_the_plan_names_the_networks_compose_would_recreate(tmp_path, capsys, deployed, deploying, recreated):
+    require_docker_daemon("it plans a compose deploy against real networks")
+    name = f"postern-plan-{uuid.uuid4().hex[:12]}"
+    try:
+        if deployed is not None:
+            _plan_project(tmp_path, name, deployed)
+            _compose(tmp_path, "up", "--no-start", "--build")
+        _plan_project(tmp_path, name, deploying)
+        assert vd.main(["--print-recreated-networks", "--project-dir", str(tmp_path)]) == 0
+        assert capsys.readouterr().out == (f"{name}-tunnels\n" if recreated else "")
+    finally:
+        _compose(tmp_path, "down", "--rmi", "all")
+
+
 # Instance resolution --------------------------------------------------------------------------------------------------
 def test_resolve_instance_id_defaults_to_the_project_name():
     assert vd.resolve_instance_id({"services": {}}, "postern") == "postern"
@@ -1806,6 +1975,25 @@ def test_print_revision_mode_emits_one_line(repo):
                          text=True).stdout
     assert out.strip() == vd.git_revision(repo)
     assert len(out.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--print-revision", "--print-shell-overrides"],
+        ["--print-revision", "--print-recreated-networks"],
+        ["--print-shell-overrides", "--print-recreated-networks"],
+    ],
+)
+def test_two_print_modes_are_a_usage_error(flags, monkeypatch, capsys):
+    """Each mode prints one answer and exits; a second one would be silently ignored."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    with pytest.raises(SystemExit) as exc:
+        vd.main(flags)
+    assert exc.value.code == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "not allowed with argument" in out.err
 
 
 def test_parse_args_defaults_both_dirs_to_the_repo_root():

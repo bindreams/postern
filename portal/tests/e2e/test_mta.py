@@ -10,6 +10,7 @@ tests in this file do not declare ``pytestmark``.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import uuid
@@ -23,7 +24,6 @@ from postern_provisioner import lego_env
 from ._helpers import E2E_MTA_IMAGE, E2E_PROVISIONER_IMAGE, run
 from ._mta_helpers import (
     assert_mta_submit_network_is_internal_and_disjoint,
-    compose_mta,
     docker_inspect,
     get_container_id,
     get_provisioner_state,
@@ -398,7 +398,10 @@ PQ_RECIPIENT = "pq@elsewhere.test"
 STARTTLS_FRONT_PORT = 10030
 STARTTLS_SERVER_PORT = 10031
 STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
-STARTTLS_FRONT_PATH = "/tmp/starttls-front.py"
+# On the e2e-mta default network (10.234.45.0/24), above Docker's sequential allocations; the transport entry in
+# e2e-mta.compose.yaml routes PQ_RECIPIENT here.
+STARTTLS_FRONT_IP = "10.234.45.250"
+STARTTLS_FRONT_NAME = "postern-e2e-mta-starttls-front"
 
 
 @pytest.mark.parametrize("port", [25, 587])
@@ -434,8 +437,27 @@ import json, subprocess, sys
 for line in subprocess.run(["postqueue", "-j"], check=True, capture_output=True, text=True).stdout.splitlines():
     entry = json.loads(line)
     if any(r["address"] == sys.argv[1] for r in entry["recipients"]):
-        subprocess.run(["postsuper", "-d", entry["queue_id"], entry["queue_name"]], check=True)
+        subprocess.run(["postsuper", "-d", entry["queue_id"]], check=True)
 """
+
+
+def _wait_for_log_line(container: str, wanted: str) -> None:
+    """Follow ``container``'s output until a line equal to ``wanted``; fails if the container stops first."""
+    follow = subprocess.Popen(["docker", "logs", "--follow", container],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,
+                              text=True)
+    assert follow.stdout is not None
+    lines: list[str] = []
+    try:
+        for line in follow.stdout:
+            if line.strip() == wanted:
+                return
+            lines.append(line)
+    finally:
+        follow.kill()
+        follow.wait()
+    raise AssertionError(f"{container} stopped before printing {wanted}:\n" + "".join(lines))
 
 
 def _mta_log_until_delivery_outcome(since: str, message_id: str, recipient: str) -> list[str]:
@@ -469,29 +491,22 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     """Postfix's smtp client lists the hybrid in its first ClientHello but sends no hybrid key share, so a server that
     wants the hybrid asks for it (HelloRetryRequest) and the handshake ends on it.
 
-    The peer is a STARTTLS front spliced to ``openssl s_server -trace -groups X25519MLKEM768``, which answers 421
-    after the handshake, so the delivery itself defers.
+    The peer is a STARTTLS front, in its own container, spliced to ``openssl s_server -trace -groups
+    X25519MLKEM768``, which answers 421 after the handshake, so the delivery itself defers.
     """
     since = mta_exec("date", "+%s").stdout.strip()
-    mta_exec("sh", "-c", f"cat > {STARTTLS_FRONT_PATH}", stdin=STARTTLS_FRONT_SCRIPT.read_text(encoding="utf-8"))
-    # The front exits when its stdin closes, which killing this `compose exec` does.
-    front = subprocess.Popen(
-        compose_mta(
-            "exec", "-T", "mta", "python3", STARTTLS_FRONT_PATH, str(STARTTLS_FRONT_PORT), str(STARTTLS_SERVER_PORT),
-            "/etc/letsencrypt/live/postern.test/fullchain.pem", "/etc/letsencrypt/live/postern.test/privkey.pem",
-            HYBRID_GROUP
-        ),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    tls_dir = os.environ["POSTERN_E2E_TLS_DIR"]
+    subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
     try:
-        assert front.stdout is not None
-        startup = []
-        while (line := front.stdout.readline()) and line.strip() != "READY":
-            startup.append(line)
-        assert line, "STARTTLS front exited before listening:\n" + "".join(startup)
+        run([
+            "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", "postern-e2e-mta-default",
+            "--ip", STARTTLS_FRONT_IP, "--mount", f"type=bind,source={STARTTLS_FRONT_SCRIPT},target=/front.py,readonly",
+            "--mount", f"type=bind,source={tls_dir},target=/tls,readonly", "--entrypoint", "python3", E2E_MTA_IMAGE,
+            "/front.py",
+            str(STARTTLS_FRONT_PORT),
+            str(STARTTLS_SERVER_PORT), "/tls/fullchain.pem", "/tls/privkey.pem", HYBRID_GROUP
+        ])
+        _wait_for_log_line(STARTTLS_FRONT_NAME, "READY")
 
         message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
         mta_exec(
@@ -504,13 +519,11 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
             ),
         )
         log = _mta_log_until_delivery_outcome(since, message_id, PQ_RECIPIENT)
-        front_output = front.stdout.read()
-        front.wait()
+        run(["docker", "wait", STARTTLS_FRONT_NAME])
+        front_output = run(["docker", "logs", STARTTLS_FRONT_NAME]).stdout
     finally:
         try:
-            if front.poll() is None:
-                front.kill()
-                front.wait()
+            subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
         finally:
             # The delivery defers by design; a queued copy would otherwise stay for the rest of the session.
             mta_exec("python3", "-c", _DELETE_QUEUED_FOR, PQ_RECIPIENT)
@@ -520,9 +533,8 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     assert HYBRID_GROUP_CODE in supported, f"first ClientHello supported_groups {sorted(supported)} lacks the hybrid"
     assert HYBRID_GROUP_CODE not in shares, f"first ClientHello sent a hybrid key share: {sorted(shares)}"
 
-    established = [
-        line for line in log if f"TLS connection established to 127.0.0.1[127.0.0.1]:{STARTTLS_FRONT_PORT}:" in line
-    ]
+    peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
+    established = [line for line in log if f"TLS connection established to {peer}:" in line]
     assert len(established) == 1, "".join(log)
     key_exchange = re.search(r" key-exchange (\S+)", established[0])
     assert key_exchange and key_exchange.group(1) == HYBRID_GROUP, established[0]

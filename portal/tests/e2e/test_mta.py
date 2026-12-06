@@ -398,8 +398,8 @@ PQ_RECIPIENT = "pq@elsewhere.test"
 STARTTLS_FRONT_PORT = 10030
 STARTTLS_SERVER_PORT = 10031
 STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
-# On the e2e-mta default network (10.234.45.0/24), above Docker's sequential allocations; the transport entry in
-# e2e-mta.compose.yaml routes PQ_RECIPIENT here.
+# On the e2e-mta default network (10.234.45.0/24), outside its ip_range for Docker's own assignments; the transport
+# entry in e2e-mta.compose.yaml routes PQ_RECIPIENT here.
 STARTTLS_FRONT_IP = "10.234.45.250"
 STARTTLS_FRONT_NAME = "postern-e2e-mta-starttls-front"
 
@@ -500,9 +500,8 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     try:
         run([
             "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", "postern-e2e-mta-default",
-            "--ip", STARTTLS_FRONT_IP, "--mount", f"type=bind,source={STARTTLS_FRONT_SCRIPT},target=/front.py,readonly",
-            "--mount", f"type=bind,source={tls_dir},target=/tls,readonly", "--entrypoint", "python3", E2E_MTA_IMAGE,
-            "/front.py",
+            "--ip", STARTTLS_FRONT_IP, "-v", f"{STARTTLS_FRONT_SCRIPT.as_posix()}:/front.py:ro", "-v",
+            f"{Path(tls_dir).as_posix()}:/tls:ro", "--entrypoint", "python3", E2E_MTA_IMAGE, "/front.py",
             str(STARTTLS_FRONT_PORT),
             str(STARTTLS_SERVER_PORT), "/tls/fullchain.pem", "/tls/privkey.pem", HYBRID_GROUP
         ])
@@ -519,8 +518,17 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
             ),
         )
         log = _mta_log_until_delivery_outcome(since, message_id, PQ_RECIPIENT)
-        run(["docker", "wait", STARTTLS_FRONT_NAME])
-        front_output = run(["docker", "logs", STARTTLS_FRONT_NAME]).stdout
+        # Only a client that reached the front lets it exit; without one, waiting on it would never return.
+        peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
+        established = [line for line in log if f"TLS connection established to {peer}:" in line]
+        assert len(established) == 1, "".join(log)
+        front_status = run(["docker", "wait", STARTTLS_FRONT_NAME]).stdout.strip()
+        front_output = subprocess.run(["docker", "logs", STARTTLS_FRONT_NAME],
+                                      check=True,
+                                      stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT,
+                                      text=True).stdout
+        assert front_status == "0", f"STARTTLS front exited {front_status}:\n{front_output}"
     finally:
         try:
             subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
@@ -533,8 +541,5 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     assert HYBRID_GROUP_CODE in supported, f"first ClientHello supported_groups {sorted(supported)} lacks the hybrid"
     assert HYBRID_GROUP_CODE not in shares, f"first ClientHello sent a hybrid key share: {sorted(shares)}"
 
-    peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
-    established = [line for line in log if f"TLS connection established to {peer}:" in line]
-    assert len(established) == 1, "".join(log)
     key_exchange = re.search(r" key-exchange (\S+)", established[0])
     assert key_exchange and key_exchange.group(1) == HYBRID_GROUP, established[0]

@@ -428,6 +428,15 @@ def _first_client_hello_groups(trace: str) -> tuple[set[int], set[int]]:
     return supported, shares
 
 
+_DELETE_QUEUED_FOR = """
+import json, subprocess, sys
+for line in subprocess.run(["postqueue", "-j"], check=True, capture_output=True, text=True).stdout.splitlines():
+    entry = json.loads(line)
+    if any(r["address"] == sys.argv[1] for r in entry["recipients"]):
+        subprocess.run(["postsuper", "-d", entry["queue_id"]], check=True)
+"""
+
+
 def _mta_log_until_delivery_outcome(since: str, message_id: str, recipient: str) -> list[str]:
     """mta log lines from ``since`` (epoch seconds) up to Postfix's delivery outcome for ``message_id``."""
     follow = subprocess.Popen(
@@ -463,6 +472,7 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     after the handshake, so the delivery itself defers.
     """
     since = mta_exec("date", "+%s").stdout.strip()
+    front_pids: list[str] = []
     front = subprocess.Popen(
         compose_mta(
             "exec", "-T", "mta", "python3", "-", str(STARTTLS_FRONT_PORT), str(STARTTLS_SERVER_PORT),
@@ -481,6 +491,8 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
         startup = []
         while (line := front.stdout.readline()) and line.strip() != "READY":
             startup.append(line)
+            if line.startswith("PIDS "):
+                front_pids = line.split()[1:]
         assert line, "STARTTLS front exited before listening:\n" + "".join(startup)
 
         message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
@@ -498,7 +510,11 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
         front.wait()
     finally:
         if front.poll() is None:
+            # Killing `compose exec` leaves the front and s_server running inside the container.
+            mta_exec("sh", "-c", f"kill {' '.join(front_pids)} 2>/dev/null; true")
             front.kill()
+        # The delivery defers by design; a queued copy would otherwise stay for the rest of the session.
+        mta_exec("python3", "-c", _DELETE_QUEUED_FOR, PQ_RECIPIENT)
 
     assert "\nTRACE\n" in front_output, front_output
     supported, shares = _first_client_hello_groups(front_output.split("\nTRACE\n", 1)[1])

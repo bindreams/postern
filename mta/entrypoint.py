@@ -300,6 +300,7 @@ def main() -> NoReturn:
         TRANSPORT_OVERRIDE=transport_override_block,
     )
     render_template("master.cf.tmpl", Path("/etc/postfix/master.cf"))
+    render_template("openssl.cnf.tmpl", Path("/etc/postfix/openssl.cnf"))
     render_template(
         "opendkim.conf.tmpl",
         Path("/etc/opendkim/opendkim.conf"),

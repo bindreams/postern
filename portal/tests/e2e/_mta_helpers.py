@@ -14,8 +14,10 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # Re-exported for e2e callers; see _compose.py's production_mta_submit_subnet docstring.
@@ -55,6 +57,60 @@ def mta_exec(*cmd: str, stdin: str | None = None) -> subprocess.CompletedProcess
 
 def portal_mta_exec(*cmd: str, stdin: str | None = None) -> subprocess.CompletedProcess:
     return compose_mta_exec(*cmd, service="portal", stdin=stdin)
+
+
+# TLS probes (run inside the mta container) ============================================================================
+# "Negotiated TLS1.3 group: X25519MLKEM768", "Peer Temp Key: X25519, 253 bits", "Peer Temp Key: ECDH, prime256v1, ..."
+_NEGOTIATED_GROUP_RE = re.compile(
+    r"^(?:Negotiated TLS1\.3 group: (\S+)|Peer Temp Key: (?:(?:EC)?DH, )?([^,\s]+))", re.MULTILINE
+)
+
+
+def s_client_starttls(port: int, *args: str) -> subprocess.CompletedProcess:
+    """Run ``openssl s_client -starttls smtp -brief`` against ``127.0.0.1:<port>`` inside the mta container.
+
+    Returns with stdout and stderr merged and the exit status unchecked: a refused handshake is an outcome to assert
+    on. ``CONNECTION ESTABLISHED`` in the output marks a completed handshake.
+    """
+    return subprocess.run(
+        compose_mta(
+            "exec", "-T", "mta", "openssl", "s_client", "-starttls", "smtp", "-connect", f"127.0.0.1:{port}", "-brief",
+            "-no_ign_eof", *args
+        ),
+        input="",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+
+
+def negotiated_group(s_client_output: str) -> str | None:
+    """The key-exchange group ``s_client -brief`` reports, or None if it reports none."""
+    m = _NEGOTIATED_GROUP_RE.search(s_client_output)
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def follow_logs_until(container: str,
+                      done: Callable[[list[str]], bool],
+                      what: str,
+                      *,
+                      since: str | None = None) -> list[str]:
+    """``container``'s log lines (stdout and stderr), followed until ``done(lines)``; fails, naming ``what``, if the
+    container stops first. ``since`` is passed to ``docker logs --since``."""
+    cmd = ["docker", "logs", "--follow", *(["--since", since] if since is not None else []), container]
+    follow = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert follow.stdout is not None
+    lines: list[str] = []
+    try:
+        for line in follow.stdout:
+            lines.append(line)
+            if done(lines):
+                return lines
+    finally:
+        follow.kill()
+        follow.wait()
+    raise AssertionError(f"{container} stopped before {what}:\n" + "".join(lines))
 
 
 # DKIM volume access (read via the mta container) ======================================================================

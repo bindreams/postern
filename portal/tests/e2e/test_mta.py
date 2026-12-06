@@ -10,8 +10,12 @@ tests in this file do not declare ``pytestmark``.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import uuid
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -25,7 +29,10 @@ from ._mta_helpers import (
     get_container_id,
     get_provisioner_state,
     mta_exec,
+    follow_logs_until,
+    negotiated_group,
     read_dkim_volume_file,
+    s_client_starttls,
 )
 
 SELECTOR_RE = re.compile(r"^s[12]$")
@@ -382,3 +389,138 @@ def test_smtp_tls_cafile_set_for_mta_sts_secure_policy(mta_e2e_stack):
     assert out == "/etc/ssl/certs/ca-certificates.crt", (
         f"smtp_tls_CAfile is {out!r}, expected '/etc/ssl/certs/ca-certificates.crt'"
     )
+
+
+# TLS key exchange =====================================================================================================
+HYBRID_GROUP = "X25519MLKEM768"
+HYBRID_GROUP_CODE = 4588  # IANA TLS group id, as `openssl -trace` prints it
+
+# Routed to the STARTTLS front by MTA_E2E_TRANSPORT_OVERRIDE in e2e-mta.compose.yaml.
+PQ_RECIPIENT = "pq@elsewhere.test"
+STARTTLS_FRONT_PORT = 10030
+STARTTLS_SERVER_PORT = 10031
+STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
+# Outside the network's ip_range (see e2e-mta.compose.yaml), so Docker never assigns it.
+STARTTLS_FRONT_IP = "10.234.45.250"
+STARTTLS_FRONT_NAME = "postern-e2e-mta-starttls-front"
+# networks.default.name in e2e-mta.compose.yaml.
+E2E_MTA_DEFAULT_NETWORK = "postern-e2e-mta-default"
+
+
+@pytest.mark.parametrize("port", [25, 587])
+def test_inbound_prefers_hybrid_over_client_preferred_x25519(mta_e2e_stack, port):
+    """A client that lists X25519 first and sends only an X25519 key share still ends on the hybrid."""
+    result = s_client_starttls(port, "-groups", f"X25519:{HYBRID_GROUP}")
+    assert "CONNECTION ESTABLISHED" in result.stdout, result.stdout
+    assert negotiated_group(result.stdout) == HYBRID_GROUP, result.stdout
+
+
+@pytest.mark.parametrize("port", [25, 587])
+def test_inbound_accepts_hybrid_only_client(mta_e2e_stack, port):
+    result = s_client_starttls(port, "-groups", HYBRID_GROUP)
+    assert "CONNECTION ESTABLISHED" in result.stdout, result.stdout
+    assert negotiated_group(result.stdout) == HYBRID_GROUP, result.stdout
+
+
+def _first_client_hello_groups(trace: str) -> tuple[set[int], set[int]]:
+    """(supported_groups, key_share groups) of the first ClientHello in an ``openssl -trace`` dump."""
+    hello = trace.split("ClientHello", 1)[1].split("TLS Record", 1)[0]
+    extensions = {}
+    for block in re.split(r"^\s*extension_type=", hello, flags=re.MULTILINE)[1:]:
+        name, body = block.split("(", 1)
+        extensions[name] = body
+    # Each group is one line ending in its numeric id: "ecdh_x25519 (29)", "secp256r1 (P-256) (23)".
+    supported = {int(c) for c in re.findall(r"\((\d+)\)$", extensions["supported_groups"], re.MULTILINE)}
+    shares = {int(c) for c in re.findall(r"NamedGroup: .*\((\d+)\)$", extensions.get("key_share", ""), re.MULTILINE)}
+    return supported, shares
+
+
+_DELETE_QUEUED_FOR = """
+import json, subprocess, sys
+for line in subprocess.run(["postqueue", "-j"], check=True, capture_output=True, text=True).stdout.splitlines():
+    entry = json.loads(line)
+    if any(r["address"] == sys.argv[1] for r in entry["recipients"]):
+        subprocess.run(["postsuper", "-d", entry["queue_id"]], check=True)
+"""
+
+
+def _container_output(container: str) -> str:
+    """``container``'s stdout and stderr so far, interleaved."""
+    return subprocess.run(["docker", "logs", container],
+                          check=True,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True).stdout
+
+
+def _delivery_outcome_logged(message_id: str, recipient: str) -> Callable[[list[str]], bool]:
+    """True once the log holds Postfix's delivery outcome for ``message_id`` to ``recipient``."""
+
+    queued = re.compile(r" ([0-9A-Za-z]+): message-id=" + re.escape(message_id))
+    queue_id: list[str] = []
+
+    # cleanup logs the message-id before any delivery attempt is logged.
+    def done(lines: list[str]) -> bool:
+        if not queue_id:
+            if m := queued.search(lines[-1]):
+                queue_id.append(m.group(1))
+            return False
+        return f" {queue_id[0]}: to=<{recipient}>" in lines[-1] and " status=" in lines[-1]
+
+    return done
+
+
+def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_stack):
+    """Postfix's smtp client lists the hybrid in its first ClientHello but sends no hybrid key share, so a server that
+    wants the hybrid asks for it (HelloRetryRequest) and the handshake ends on it.
+
+    The peer is a STARTTLS front (_starttls_trace_front.py) that answers 421 after the handshake, so the delivery
+    defers.
+    """
+    since = mta_exec("date", "+%s").stdout.strip()
+    tls_dir = os.environ["POSTERN_E2E_TLS_DIR"]
+    subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
+    try:
+        run([
+            "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", E2E_MTA_DEFAULT_NETWORK,
+            "--ip", STARTTLS_FRONT_IP, "-v", f"{STARTTLS_FRONT_SCRIPT.as_posix()}:/front.py:ro", "-v",
+            f"{Path(tls_dir).as_posix()}:/tls:ro", "--entrypoint", "python3", E2E_MTA_IMAGE, "/front.py",
+            str(STARTTLS_FRONT_PORT),
+            str(STARTTLS_SERVER_PORT), "/tls/fullchain.pem", "/tls/privkey.pem", HYBRID_GROUP
+        ])
+        follow_logs_until(STARTTLS_FRONT_NAME, lambda lines: lines[-1].strip() == "READY", "READY")
+
+        message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
+        mta_exec(
+            "sendmail",
+            "-i",
+            PQ_RECIPIENT,
+            stdin=(
+                f"Message-ID: {message_id}\r\nFrom: probe@postern.test\r\nTo: {PQ_RECIPIENT}\r\n"
+                "Subject: e2e outbound key exchange probe\r\n\r\nbody\r\n"
+            ),
+        )
+        outcome = _delivery_outcome_logged(message_id, PQ_RECIPIENT)
+        log = follow_logs_until(get_container_id("mta"), outcome, "the delivery outcome", since=since)
+        # The front exits only after a client has reached it, so wait on it only once the handshake is logged.
+        peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
+        established = [line for line in log if f"TLS connection established to {peer}:" in line]
+        if len(established) != 1:
+            raise AssertionError("".join(log) + "\nSTARTTLS front so far:\n" + _container_output(STARTTLS_FRONT_NAME))
+        front_status = run(["docker", "wait", STARTTLS_FRONT_NAME]).stdout.strip()
+        front_output = _container_output(STARTTLS_FRONT_NAME)
+        assert front_status == "0", f"STARTTLS front exited {front_status}:\n{front_output}"
+    finally:
+        try:
+            subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
+        finally:
+            # The delivery defers by design; a queued copy would otherwise stay for the rest of the session.
+            mta_exec("python3", "-c", _DELETE_QUEUED_FOR, PQ_RECIPIENT)
+
+    assert "\nTRACE\n" in front_output, front_output
+    supported, shares = _first_client_hello_groups(front_output.split("\nTRACE\n", 1)[1])
+    assert HYBRID_GROUP_CODE in supported, f"first ClientHello supported_groups {sorted(supported)} lacks the hybrid"
+    assert HYBRID_GROUP_CODE not in shares, f"first ClientHello sent a hybrid key share: {sorted(shares)}"
+
+    key_exchange = re.search(r" key-exchange (\S+)", established[0])
+    assert key_exchange and key_exchange.group(1) == HYBRID_GROUP, established[0]

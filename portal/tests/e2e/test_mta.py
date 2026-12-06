@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,8 @@ from ._mta_helpers import (
     get_container_id,
     get_provisioner_state,
     mta_exec,
+    PROJECT_MTA,
+    follow_logs_until,
     negotiated_group,
     read_dkim_volume_file,
     s_client_starttls,
@@ -398,8 +401,7 @@ PQ_RECIPIENT = "pq@elsewhere.test"
 STARTTLS_FRONT_PORT = 10030
 STARTTLS_SERVER_PORT = 10031
 STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
-# On the e2e-mta default network (10.234.45.0/24), outside its ip_range for Docker's own assignments; the transport
-# entry in e2e-mta.compose.yaml routes PQ_RECIPIENT here.
+# Outside the network's ip_range (see e2e-mta.compose.yaml), so Docker never assigns it.
 STARTTLS_FRONT_IP = "10.234.45.250"
 STARTTLS_FRONT_NAME = "postern-e2e-mta-starttls-front"
 
@@ -450,71 +452,37 @@ def _container_output(container: str) -> str:
                           text=True).stdout
 
 
-def _wait_for_log_line(container: str, wanted: str) -> None:
-    """Follow ``container``'s output until a line equal to ``wanted``; fails if the container stops first."""
-    follow = subprocess.Popen(["docker", "logs", "--follow", container],
-                              stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT,
-                              text=True)
-    assert follow.stdout is not None
-    lines: list[str] = []
-    try:
-        for line in follow.stdout:
-            if line.strip() == wanted:
-                return
-            lines.append(line)
-    finally:
-        follow.kill()
-        follow.wait()
-    raise AssertionError(f"{container} stopped before printing {wanted}:\n" + "".join(lines))
+def _delivery_outcome_logged(message_id: str, recipient: str) -> Callable[[list[str]], bool]:
+    """True once the log holds Postfix's delivery outcome for ``message_id`` to ``recipient``."""
 
+    queued = re.compile(r" ([0-9A-Za-z]+): message-id=" + re.escape(message_id))
 
-def _mta_log_until_delivery_outcome(since: str, message_id: str, recipient: str) -> list[str]:
-    """mta log lines from ``since`` (epoch seconds) up to Postfix's delivery outcome for ``message_id``."""
-    follow = subprocess.Popen(
-        ["docker", "logs", "--follow", "--since", since,
-         get_container_id("mta")],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    assert follow.stdout is not None
-    lines: list[str] = []
-    queue_id = None
-    try:
-        for line in follow.stdout:
-            lines.append(line)
-            if queue_id is None and (m := re.search(r" ([0-9A-Za-z]+): message-id=" + re.escape(message_id), line)):
-                queue_id = m.group(1)
-            if queue_id is not None and any(
-                f" {queue_id}: to=<{recipient}>" in seen and " status=" in seen for seen in lines
-            ):
-                return lines
-    finally:
-        follow.kill()
-        follow.wait()
-    raise AssertionError("docker logs ended before the delivery outcome:\n" + "".join(lines))
+    def done(lines: list[str]) -> bool:
+        ids = [m.group(1) for line in lines if (m := queued.search(line))]
+        return bool(ids) and any(f" {ids[0]}: to=<{recipient}>" in line and " status=" in line for line in lines)
+
+    return done
 
 
 def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_stack):
     """Postfix's smtp client lists the hybrid in its first ClientHello but sends no hybrid key share, so a server that
     wants the hybrid asks for it (HelloRetryRequest) and the handshake ends on it.
 
-    The peer is a STARTTLS front, in its own container, spliced to ``openssl s_server -trace -groups
-    X25519MLKEM768``, which answers 421 after the handshake, so the delivery itself defers.
+    The peer is a STARTTLS front (_starttls_trace_front.py) that answers 421 after the handshake, so the delivery
+    defers.
     """
     since = mta_exec("date", "+%s").stdout.strip()
     tls_dir = os.environ["POSTERN_E2E_TLS_DIR"]
     subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
     try:
         run([
-            "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", "postern-e2e-mta-default",
+            "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", f"{PROJECT_MTA}-default",
             "--ip", STARTTLS_FRONT_IP, "-v", f"{STARTTLS_FRONT_SCRIPT.as_posix()}:/front.py:ro", "-v",
             f"{Path(tls_dir).as_posix()}:/tls:ro", "--entrypoint", "python3", E2E_MTA_IMAGE, "/front.py",
             str(STARTTLS_FRONT_PORT),
             str(STARTTLS_SERVER_PORT), "/tls/fullchain.pem", "/tls/privkey.pem", HYBRID_GROUP
         ])
-        _wait_for_log_line(STARTTLS_FRONT_NAME, "READY")
+        follow_logs_until(STARTTLS_FRONT_NAME, lambda lines: lines[-1].strip() == "READY")
 
         message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
         mta_exec(
@@ -526,7 +494,8 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
                 "Subject: e2e outbound key exchange probe\r\n\r\nbody\r\n"
             ),
         )
-        log = _mta_log_until_delivery_outcome(since, message_id, PQ_RECIPIENT)
+        outcome = _delivery_outcome_logged(message_id, PQ_RECIPIENT)
+        log = follow_logs_until(get_container_id("mta"), outcome, since=since)
         # The front exits only after a client has reached it, so wait on it only once the handshake is logged.
         peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
         established = [line for line in log if f"TLS connection established to {peer}:" in line]

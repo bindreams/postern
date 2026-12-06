@@ -28,13 +28,12 @@ from ._mta_helpers import (
 
 
 def _restart_mta() -> None:
-    """Restart the mta, which re-renders its configuration, and wait for it to be healthy again."""
+    """Restart the mta and wait for healthy."""
     subprocess.run(compose_mta("restart", "mta"), check=False)
     try:
         wait_for_healthy(get_container_id("mta"), timeout=90)
     except AssertionError:
-        # If the restart fails to come back, surface a loud signal but
-        # don't mask the original test failure.
+        # Don't mask the original test failure.
         print("WARNING: mta did not return to healthy state after restart")  # noqa: T201
 
 

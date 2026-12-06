@@ -2,10 +2,8 @@
 
 Arguments: front port, s_server port, certificate, key, s_server ``-groups`` list.
 
-Starts s_server on 127.0.0.1:<s_server port>, listens on <front port> and prints ``READY``. Takes one SMTP client
-through the greeting, EHLO and STARTTLS, then splices its socket to s_server. s_server runs the TLS handshake, sends
-the 421 reply it was given on stdin, and closes the connection at stdin's end, so the client defers the delivery. Once
-both sides have closed and s_server has exited, prints ``TRACE`` followed by the s_server trace, and exits.
+Prints ``READY`` once listening; after one client's STARTTLS, splices it to s_server, which completes the handshake,
+sends a 421 (from stdin) and closes. Then prints ``TRACE`` and the s_server trace, and exits with s_server's status.
 """
 
 import socket
@@ -32,8 +30,8 @@ def pump(src: socket.socket, dst: socket.socket) -> None:
     try:
         while data := src.recv(65536):
             dst.sendall(data)
-    except OSError:
-        pass
+    except OSError as e:
+        print(f"splice: {e!r}", file=sys.stderr, flush=True)
     finally:
         try:
             dst.shutdown(socket.SHUT_WR)
@@ -97,7 +95,9 @@ def main() -> None:
     drain.join()
     print("".join(server_output))
     print("TRACE")
-    print(TRACE_PATH.read_text())
+    print(TRACE_PATH.read_text(), flush=True)
+    if server.returncode != 0:
+        sys.exit(f"s_server exited {server.returncode}")
 
 
 main()

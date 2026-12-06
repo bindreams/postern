@@ -17,6 +17,7 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # Re-exported for e2e callers; see _compose.py's production_mta_submit_subnet docstring.
@@ -59,7 +60,10 @@ def portal_mta_exec(*cmd: str, stdin: str | None = None) -> subprocess.Completed
 
 
 # TLS probes (run inside the mta container) ============================================================================
-_NEGOTIATED_GROUP_RE = re.compile(r"^(?:Negotiated TLS1\.3 group|Peer Temp Key): ([^,\s]+)", re.MULTILINE)
+# "Negotiated TLS1.3 group: X25519MLKEM768", "Peer Temp Key: X25519, 253 bits", "Peer Temp Key: ECDH, prime256v1, ..."
+_NEGOTIATED_GROUP_RE = re.compile(
+    r"^(?:Negotiated TLS1\.3 group: (\S+)|Peer Temp Key: (?:ECDH, )?([^,\s]+))", re.MULTILINE
+)
 
 
 def s_client_starttls(port: int, *args: str) -> subprocess.CompletedProcess:
@@ -84,7 +88,25 @@ def s_client_starttls(port: int, *args: str) -> subprocess.CompletedProcess:
 def negotiated_group(s_client_output: str) -> str | None:
     """The key-exchange group ``s_client -brief`` reports, or None if it reports none."""
     m = _NEGOTIATED_GROUP_RE.search(s_client_output)
-    return m.group(1) if m else None
+    return (m.group(1) or m.group(2)) if m else None
+
+
+def follow_logs_until(container: str, done: Callable[[list[str]], bool], *, since: str | None = None) -> list[str]:
+    """``container``'s log lines (stdout and stderr), followed until ``done(lines)``; fails if the container stops
+    first. ``since`` is passed to ``docker logs --since``."""
+    cmd = ["docker", "logs", "--follow", *(["--since", since] if since is not None else []), container]
+    follow = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert follow.stdout is not None
+    lines: list[str] = []
+    try:
+        for line in follow.stdout:
+            lines.append(line)
+            if done(lines):
+                return lines
+    finally:
+        follow.kill()
+        follow.wait()
+    raise AssertionError(f"{container} stopped before the awaited log line:\n" + "".join(lines))
 
 
 # DKIM volume access (read via the mta container) ======================================================================

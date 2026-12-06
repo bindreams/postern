@@ -1,4 +1,4 @@
-# OpenSSL settings for Postfix (tls_config_file, tls_config_name in main.cf) -- rendered at startup by entrypoint.py.
+# OpenSSL settings for Postfix (tls_config_file, tls_config_name in main.cf).
 # The groups of Postfix 3.11's default: as a server, prefer X25519MLKEM768; as a client, offer it but send a key share
 # only for X25519 (`*`), keeping the ClientHello within one TCP segment for servers that mishandle a larger one.
 postfix = postfix_settings

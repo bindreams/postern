@@ -441,6 +441,15 @@ for line in subprocess.run(["postqueue", "-j"], check=True, capture_output=True,
 """
 
 
+def _container_output(container: str) -> str:
+    """``container``'s stdout and stderr so far, interleaved."""
+    return subprocess.run(["docker", "logs", container],
+                          check=True,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True).stdout
+
+
 def _wait_for_log_line(container: str, wanted: str) -> None:
     """Follow ``container``'s output until a line equal to ``wanted``; fails if the container stops first."""
     follow = subprocess.Popen(["docker", "logs", "--follow", container],
@@ -518,16 +527,13 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
             ),
         )
         log = _mta_log_until_delivery_outcome(since, message_id, PQ_RECIPIENT)
-        # Only a client that reached the front lets it exit; without one, waiting on it would never return.
+        # The front exits only after a client has reached it, so wait on it only once the handshake is logged.
         peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
         established = [line for line in log if f"TLS connection established to {peer}:" in line]
-        assert len(established) == 1, "".join(log)
+        if len(established) != 1:
+            raise AssertionError("".join(log) + "\nSTARTTLS front so far:\n" + _container_output(STARTTLS_FRONT_NAME))
         front_status = run(["docker", "wait", STARTTLS_FRONT_NAME]).stdout.strip()
-        front_output = subprocess.run(["docker", "logs", STARTTLS_FRONT_NAME],
-                                      check=True,
-                                      stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT,
-                                      text=True).stdout
+        front_output = _container_output(STARTTLS_FRONT_NAME)
         assert front_status == "0", f"STARTTLS front exited {front_status}:\n{front_output}"
     finally:
         try:

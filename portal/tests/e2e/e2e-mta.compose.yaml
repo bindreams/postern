@@ -173,8 +173,9 @@ networks:
     ipam:
       config:
         - subnet: 10.234.45.0/24
-          # Docker assigns addresses only below .128, so the STARTTLS front test_mta.py starts at .250 is never taken.
-          ip_range: 10.234.45.0/25
+          # Docker assigns addresses only from .128-.191, so mailpit's .10 and the STARTTLS front's .250 (test_mta.py)
+          # are never taken.
+          ip_range: 10.234.45.128/26
   e2e-tunnel-entry:
     name: e2e-tunnel-entry-mta
   e2e-shadowsocks:

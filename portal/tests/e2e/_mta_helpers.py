@@ -62,7 +62,7 @@ def portal_mta_exec(*cmd: str, stdin: str | None = None) -> subprocess.Completed
 # TLS probes (run inside the mta container) ============================================================================
 # "Negotiated TLS1.3 group: X25519MLKEM768", "Peer Temp Key: X25519, 253 bits", "Peer Temp Key: ECDH, prime256v1, ..."
 _NEGOTIATED_GROUP_RE = re.compile(
-    r"^(?:Negotiated TLS1\.3 group: (\S+)|Peer Temp Key: (?:ECDH, )?([^,\s]+))", re.MULTILINE
+    r"^(?:Negotiated TLS1\.3 group: (\S+)|Peer Temp Key: (?:(?:EC)?DH, )?([^,\s]+))", re.MULTILINE
 )
 
 
@@ -91,9 +91,13 @@ def negotiated_group(s_client_output: str) -> str | None:
     return (m.group(1) or m.group(2)) if m else None
 
 
-def follow_logs_until(container: str, done: Callable[[list[str]], bool], *, since: str | None = None) -> list[str]:
-    """``container``'s log lines (stdout and stderr), followed until ``done(lines)``; fails if the container stops
-    first. ``since`` is passed to ``docker logs --since``."""
+def follow_logs_until(container: str,
+                      done: Callable[[list[str]], bool],
+                      what: str,
+                      *,
+                      since: str | None = None) -> list[str]:
+    """``container``'s log lines (stdout and stderr), followed until ``done(lines)``; fails, naming ``what``, if the
+    container stops first. ``since`` is passed to ``docker logs --since``."""
     cmd = ["docker", "logs", "--follow", *(["--since", since] if since is not None else []), container]
     follow = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert follow.stdout is not None
@@ -106,7 +110,7 @@ def follow_logs_until(container: str, done: Callable[[list[str]], bool], *, sinc
     finally:
         follow.kill()
         follow.wait()
-    raise AssertionError(f"{container} stopped before the awaited log line:\n" + "".join(lines))
+    raise AssertionError(f"{container} stopped before {what}:\n" + "".join(lines))
 
 
 # DKIM volume access (read via the mta container) ======================================================================

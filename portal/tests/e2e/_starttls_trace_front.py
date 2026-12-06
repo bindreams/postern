@@ -97,7 +97,8 @@ def main() -> None:
     print("TRACE")
     print(TRACE_PATH.read_text(), flush=True)
     if server.returncode != 0:
-        sys.exit(f"s_server exited {server.returncode}")
+        print(f"s_server exited {server.returncode}", file=sys.stderr, flush=True)
+        sys.exit(server.returncode)
 
 
 main()

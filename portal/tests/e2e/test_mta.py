@@ -29,7 +29,6 @@ from ._mta_helpers import (
     get_container_id,
     get_provisioner_state,
     mta_exec,
-    PROJECT_MTA,
     follow_logs_until,
     negotiated_group,
     read_dkim_volume_file,
@@ -404,6 +403,8 @@ STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
 # Outside the network's ip_range (see e2e-mta.compose.yaml), so Docker never assigns it.
 STARTTLS_FRONT_IP = "10.234.45.250"
 STARTTLS_FRONT_NAME = "postern-e2e-mta-starttls-front"
+# networks.default.name in e2e-mta.compose.yaml.
+E2E_MTA_DEFAULT_NETWORK = "postern-e2e-mta-default"
 
 
 @pytest.mark.parametrize("port", [25, 587])
@@ -456,10 +457,15 @@ def _delivery_outcome_logged(message_id: str, recipient: str) -> Callable[[list[
     """True once the log holds Postfix's delivery outcome for ``message_id`` to ``recipient``."""
 
     queued = re.compile(r" ([0-9A-Za-z]+): message-id=" + re.escape(message_id))
+    queue_id: list[str] = []
 
+    # cleanup logs the message-id before any delivery attempt is logged.
     def done(lines: list[str]) -> bool:
-        ids = [m.group(1) for line in lines if (m := queued.search(line))]
-        return bool(ids) and any(f" {ids[0]}: to=<{recipient}>" in line and " status=" in line for line in lines)
+        if not queue_id:
+            if m := queued.search(lines[-1]):
+                queue_id.append(m.group(1))
+            return False
+        return f" {queue_id[0]}: to=<{recipient}>" in lines[-1] and " status=" in lines[-1]
 
     return done
 
@@ -476,13 +482,13 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     subprocess.run(["docker", "rm", "-f", STARTTLS_FRONT_NAME], check=False, capture_output=True)
     try:
         run([
-            "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", f"{PROJECT_MTA}-default",
+            "docker", "run", "-d", "--init", "--name", STARTTLS_FRONT_NAME, "--network", E2E_MTA_DEFAULT_NETWORK,
             "--ip", STARTTLS_FRONT_IP, "-v", f"{STARTTLS_FRONT_SCRIPT.as_posix()}:/front.py:ro", "-v",
             f"{Path(tls_dir).as_posix()}:/tls:ro", "--entrypoint", "python3", E2E_MTA_IMAGE, "/front.py",
             str(STARTTLS_FRONT_PORT),
             str(STARTTLS_SERVER_PORT), "/tls/fullchain.pem", "/tls/privkey.pem", HYBRID_GROUP
         ])
-        follow_logs_until(STARTTLS_FRONT_NAME, lambda lines: lines[-1].strip() == "READY")
+        follow_logs_until(STARTTLS_FRONT_NAME, lambda lines: lines[-1].strip() == "READY", "READY")
 
         message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
         mta_exec(
@@ -495,7 +501,7 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
             ),
         )
         outcome = _delivery_outcome_logged(message_id, PQ_RECIPIENT)
-        log = follow_logs_until(get_container_id("mta"), outcome, since=since)
+        log = follow_logs_until(get_container_id("mta"), outcome, "the delivery outcome", since=since)
         # The front exits only after a client has reached it, so wait on it only once the handshake is logged.
         peer = f"{STARTTLS_FRONT_IP}[{STARTTLS_FRONT_IP}]:{STARTTLS_FRONT_PORT}"
         established = [line for line in log if f"TLS connection established to {peer}:" in line]

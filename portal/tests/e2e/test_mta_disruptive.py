@@ -1,6 +1,6 @@
-"""Disruptive MTA test: opendkim down -> milter tempfail.
+"""Disruptive MTA tests: inbound TLS with an RSA certificate; opendkim down -> milter tempfail.
 
-Isolated in its own file so the module-scoped restore fixture can `compose
+Isolated in its own file so the module-scoped restore fixtures can `compose
 restart mta` without affecting other tests. The shared session-scoped
 ``mta_e2e_stack`` survives the restart (the fixture targets one service).
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -21,10 +22,93 @@ from ._mta_helpers import (
     get_container_id,
     mta_exec,
     portal_mta_exec,  # noqa: F401  (kept available for any future test in this module)
+    s_client_starttls,
     wait_for_healthy,
 )
 
 
+def _restart_mta() -> None:
+    """Restart the mta, which re-renders its configuration, and wait for it to be healthy again."""
+    subprocess.run(compose_mta("restart", "mta"), check=False)
+    try:
+        wait_for_healthy(get_container_id("mta"), timeout=90)
+    except AssertionError:
+        # If the restart fails to come back, surface a loud signal but
+        # don't mask the original test failure.
+        print("WARNING: mta did not return to healthy state after restart")  # noqa: T201
+
+
+# Inbound TLS with an RSA certificate ==================================================================================
+RSA_PROBE_DIR = "/tmp/rsa-probe"
+RSA_PROBE_CN = "rsa-probe.postern.test"
+# Inbound port -> (master.cf service, loopback port of its RSA-certificate copy).
+RSA_PROBE_SERVICES = {25: ("smtp", 10025), 587: ("submission", 10587)}
+
+_WAIT_FOR_LISTENER = """
+import socket, sys, time
+while True:
+    try:
+        socket.create_connection(("127.0.0.1", int(sys.argv[1]))).close()
+        break
+    except ConnectionRefusedError:
+        time.sleep(0.05)
+"""
+
+
+@pytest.fixture(scope="module")
+def rsa_probe_ports(mta_e2e_stack) -> Iterator[dict[int, int]]:
+    """Copies of the port 25 and 587 services on loopback ports, serving an RSA-2048 certificate.
+
+    Plain-RSA key exchange needs an RSA certificate, which production has and the e2e stack does not. The copies are
+    new master.cf services rather than a reload of 25/587: after a reload, smtpd processes of the old configuration keep
+    accepting on the shared socket until they notice the master's restart, while a new service listens only once the
+    master has loaded it. Yields inbound port -> copy port.
+    """
+    try:
+        mta_exec(
+            "sh", "-c", f"mkdir -p {RSA_PROBE_DIR} && openssl req -x509 -newkey rsa:2048 -nodes -days 1"
+            f" -keyout {RSA_PROBE_DIR}/key.pem -out {RSA_PROBE_DIR}/cert.pem -subj /CN={RSA_PROBE_CN}"
+        )
+        for service, copy_port in RSA_PROBE_SERVICES.values():
+            entry = mta_exec("postconf", "-M", f"{service}/inet").stdout.split(maxsplit=1)[1].strip()
+            name = f"127.0.0.1:{copy_port}"
+            mta_exec(
+                "postconf", "-M", f"{name}/inet={name} {entry}"
+                f" -o smtpd_tls_cert_file={RSA_PROBE_DIR}/cert.pem -o smtpd_tls_key_file={RSA_PROBE_DIR}/key.pem"
+            )
+        mta_exec("postfix", "reload")
+        for _, copy_port in RSA_PROBE_SERVICES.values():
+            mta_exec("python3", "-c", _WAIT_FOR_LISTENER, str(copy_port))
+        yield {port: copy_port for port, (_, copy_port) in RSA_PROBE_SERVICES.items()}
+    finally:
+        _restart_mta()
+
+
+@pytest.mark.parametrize("port", RSA_PROBE_SERVICES)
+def test_inbound_refuses_plain_rsa_key_exchange(rsa_probe_ports, port):
+    """A TLS 1.2 client that offers only plain-RSA key exchange (no forward secrecy) gets no session."""
+    result = s_client_starttls(rsa_probe_ports[port], "-tls1_2", "-cipher", "kRSA")
+    assert "CONNECTION ESTABLISHED" not in result.stdout, result.stdout
+    assert result.returncode != 0, result.stdout
+
+
+@pytest.mark.parametrize("port", RSA_PROBE_SERVICES)
+def test_inbound_accepts_ecdhe_rsa_tls12(rsa_probe_ports, port):
+    result = s_client_starttls(rsa_probe_ports[port], "-tls1_2", "-cipher", "ECDHE-RSA-AES128-GCM-SHA256")
+    assert "CONNECTION ESTABLISHED" in result.stdout, result.stdout
+    assert f"Peer certificate: CN={RSA_PROBE_CN}" in result.stdout, result.stdout
+    assert "Ciphersuite: ECDHE-RSA-AES128-GCM-SHA256" in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("port", RSA_PROBE_SERVICES)
+def test_inbound_accepts_default_tls13_with_rsa_certificate(rsa_probe_ports, port):
+    result = s_client_starttls(rsa_probe_ports[port])
+    assert "CONNECTION ESTABLISHED" in result.stdout, result.stdout
+    assert f"Peer certificate: CN={RSA_PROBE_CN}" in result.stdout, result.stdout
+    assert "Protocol version: TLSv1.3" in result.stdout, result.stdout
+
+
+# Milter ===============================================================================================================
 @pytest.fixture(scope="module")
 def _disrupted_opendkim(mta_e2e_stack):
     """Kill opendkim before the test runs; restart the mta container after.
@@ -116,13 +200,7 @@ def _disrupted_opendkim(mta_e2e_stack):
     finally:
         # Best-effort: even if the test failed, get opendkim back up so the
         # session can tear down cleanly.
-        subprocess.run(compose_mta("restart", "mta"), check=False)
-        try:
-            wait_for_healthy(get_container_id("mta"), timeout=90)
-        except AssertionError:
-            # If the restart fails to come back, surface a loud signal but
-            # don't mask the original test failure.
-            print("WARNING: mta did not return to healthy state after restart")  # noqa: T201
+        _restart_mta()
 
 
 def test_milter_tempfails_when_opendkim_down(

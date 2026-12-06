@@ -44,7 +44,9 @@ services:
       # Two-space-separated postfix transport table. The trailing newline matters:
       # `postmap` builds the lmdb file from this. Both domains route to the
       # IPAM-pinned mailpit IP so Postfix never does a DNS lookup. See file header.
+      # pq@elsewhere.test goes to the STARTTLS front test_mta.py starts inside the mta container.
       MTA_E2E_TRANSPORT_OVERRIDE: |
+        pq@elsewhere.test  smtp:[127.0.0.1]:10030
         postern.test  smtp:[10.234.45.10]:1025
         elsewhere.test  smtp:[10.234.45.10]:1025
     cap_drop: [ALL]

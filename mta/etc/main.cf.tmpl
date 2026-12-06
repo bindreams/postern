@@ -29,6 +29,16 @@ smtpd_tls_mandatory_protocols = >=TLSv1.2
 smtpd_tls_cert_file = /etc/letsencrypt/live/${DOMAIN}/fullchain.pem
 smtpd_tls_key_file  = /etc/letsencrypt/live/${DOMAIN}/privkey.pem
 smtpd_tls_loglevel = 1
+# No plain-RSA key exchange (no forward secrecy), on every smtpd service. The domain publishes DANE and MTA-STS
+# `mode: enforce`, so senders that honour either do not fall back to plaintext; only pre-ECDHE software chose kRSA.
+smtpd_tls_exclude_ciphers = kRSA
+
+# TLS key-exchange groups, inbound and outbound ------------------------------------------------------------------------
+# Postfix 3.10's documented route to the 3.11 default, set in openssl.cnf. A load error there disables TLS entirely.
+tls_config_file = /etc/postfix/openssl.cnf
+tls_config_name = postfix
+tls_eecdh_auto_curves =
+tls_ffdhe_auto_groups =
 
 # Outbound TLS to recipient MTAs ---------------------------------------------------------------------------------------
 # smtp_tls_security_level=dane requires DNSSEC validation -- supplied by local Unbound.

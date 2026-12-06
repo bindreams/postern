@@ -14,6 +14,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -55,6 +56,35 @@ def mta_exec(*cmd: str, stdin: str | None = None) -> subprocess.CompletedProcess
 
 def portal_mta_exec(*cmd: str, stdin: str | None = None) -> subprocess.CompletedProcess:
     return compose_mta_exec(*cmd, service="portal", stdin=stdin)
+
+
+# TLS probes (run inside the mta container) ============================================================================
+_NEGOTIATED_GROUP_RE = re.compile(r"^(?:Negotiated TLS1\.3 group|Peer Temp Key): ([^,\s]+)", re.MULTILINE)
+
+
+def s_client_starttls(port: int, *args: str) -> subprocess.CompletedProcess:
+    """Run ``openssl s_client -starttls smtp -brief`` against ``127.0.0.1:<port>`` inside the mta container.
+
+    Returns with stdout and stderr merged and the exit status unchecked: a refused handshake is an outcome to assert
+    on. ``CONNECTION ESTABLISHED`` in the output marks a completed handshake.
+    """
+    return subprocess.run(
+        compose_mta(
+            "exec", "-T", "mta", "openssl", "s_client", "-starttls", "smtp", "-connect", f"127.0.0.1:{port}", "-brief",
+            "-no_ign_eof", *args
+        ),
+        input="",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+
+
+def negotiated_group(s_client_output: str) -> str | None:
+    """The key-exchange group ``s_client -brief`` reports, or None if it reports none."""
+    m = _NEGOTIATED_GROUP_RE.search(s_client_output)
+    return m.group(1) if m else None
 
 
 # DKIM volume access (read via the mta container) ======================================================================

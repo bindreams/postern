@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 import subprocess
+import uuid
+from pathlib import Path
 
 import pytest
 
@@ -21,11 +23,14 @@ from postern_provisioner import lego_env
 from ._helpers import E2E_MTA_IMAGE, E2E_PROVISIONER_IMAGE, run
 from ._mta_helpers import (
     assert_mta_submit_network_is_internal_and_disjoint,
+    compose_mta,
     docker_inspect,
     get_container_id,
     get_provisioner_state,
     mta_exec,
+    negotiated_group,
     read_dkim_volume_file,
+    s_client_starttls,
 )
 
 SELECTOR_RE = re.compile(r"^s[12]$")
@@ -382,3 +387,127 @@ def test_smtp_tls_cafile_set_for_mta_sts_secure_policy(mta_e2e_stack):
     assert out == "/etc/ssl/certs/ca-certificates.crt", (
         f"smtp_tls_CAfile is {out!r}, expected '/etc/ssl/certs/ca-certificates.crt'"
     )
+
+
+# TLS key exchange =====================================================================================================
+HYBRID_GROUP = "X25519MLKEM768"
+HYBRID_GROUP_CODE = 4588  # IANA TLS group id, as `openssl -trace` prints it
+
+# Routed to the STARTTLS front by MTA_E2E_TRANSPORT_OVERRIDE in e2e-mta.compose.yaml.
+PQ_RECIPIENT = "pq@elsewhere.test"
+STARTTLS_FRONT_PORT = 10030
+STARTTLS_SERVER_PORT = 10031
+STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
+
+
+@pytest.mark.parametrize("port", [25, 587])
+def test_inbound_prefers_hybrid_over_client_preferred_x25519(mta_e2e_stack, port):
+    """A client that lists X25519 first and sends only an X25519 key share still ends on the hybrid."""
+    result = s_client_starttls(port, "-groups", f"X25519:{HYBRID_GROUP}")
+    assert "CONNECTION ESTABLISHED" in result.stdout, result.stdout
+    assert negotiated_group(result.stdout) == HYBRID_GROUP, result.stdout
+
+
+@pytest.mark.parametrize("port", [25, 587])
+def test_inbound_accepts_hybrid_only_client(mta_e2e_stack, port):
+    result = s_client_starttls(port, "-groups", HYBRID_GROUP)
+    assert "CONNECTION ESTABLISHED" in result.stdout, result.stdout
+    assert negotiated_group(result.stdout) == HYBRID_GROUP, result.stdout
+
+
+def _first_client_hello_groups(trace: str) -> tuple[set[int], set[int]]:
+    """(supported_groups, key_share groups) of the first ClientHello in an ``openssl -trace`` dump."""
+    hello = trace.split("ClientHello", 1)[1].split("TLS Record", 1)[0]
+    extensions = {}
+    for block in re.split(r"^\s*extension_type=", hello, flags=re.MULTILINE)[1:]:
+        name, body = block.split("(", 1)
+        extensions[name] = body
+    # Each group is one line ending in its numeric id: "ecdh_x25519 (29)", "secp256r1 (P-256) (23)".
+    supported = {int(c) for c in re.findall(r"\((\d+)\)$", extensions["supported_groups"], re.MULTILINE)}
+    shares = {int(c) for c in re.findall(r"NamedGroup: .*\((\d+)\)$", extensions.get("key_share", ""), re.MULTILINE)}
+    return supported, shares
+
+
+def _mta_log_until_delivery_outcome(since: str, message_id: str, recipient: str) -> list[str]:
+    """mta log lines from ``since`` (epoch seconds) up to Postfix's delivery outcome for ``message_id``."""
+    follow = subprocess.Popen(
+        ["docker", "logs", "--follow", "--since", since,
+         get_container_id("mta")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert follow.stdout is not None
+    lines: list[str] = []
+    queue_id = None
+    try:
+        for line in follow.stdout:
+            lines.append(line)
+            if queue_id is None and (m := re.search(r" ([0-9A-Za-z]+): message-id=" + re.escape(message_id), line)):
+                queue_id = m.group(1)
+            if queue_id is not None and any(
+                f" {queue_id}: to=<{recipient}>" in seen and " status=" in seen for seen in lines
+            ):
+                return lines
+    finally:
+        follow.kill()
+        follow.wait()
+    raise AssertionError("docker logs ended before the delivery outcome:\n" + "".join(lines))
+
+
+def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_stack):
+    """Postfix's smtp client lists the hybrid in its first ClientHello but sends no hybrid key share, so a server that
+    wants the hybrid asks for it (HelloRetryRequest) and the handshake ends on it.
+
+    The peer is a STARTTLS front spliced to ``openssl s_server -trace -groups X25519MLKEM768``, which answers 421
+    after the handshake, so the delivery itself defers.
+    """
+    since = mta_exec("date", "+%s").stdout.strip()
+    front = subprocess.Popen(
+        compose_mta(
+            "exec", "-T", "mta", "python3", "-", str(STARTTLS_FRONT_PORT), str(STARTTLS_SERVER_PORT),
+            "/etc/letsencrypt/live/postern.test/fullchain.pem", "/etc/letsencrypt/live/postern.test/privkey.pem",
+            HYBRID_GROUP
+        ),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        assert front.stdin is not None and front.stdout is not None
+        front.stdin.write(STARTTLS_FRONT_SCRIPT.read_text(encoding="utf-8"))
+        front.stdin.close()
+        startup = []
+        while (line := front.stdout.readline()) and line.strip() != "READY":
+            startup.append(line)
+        assert line, "STARTTLS front exited before listening:\n" + "".join(startup)
+
+        message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
+        mta_exec(
+            "sendmail",
+            "-i",
+            PQ_RECIPIENT,
+            stdin=(
+                f"Message-ID: {message_id}\r\nFrom: probe@postern.test\r\nTo: {PQ_RECIPIENT}\r\n"
+                "Subject: e2e outbound key exchange probe\r\n\r\nbody\r\n"
+            ),
+        )
+        log = _mta_log_until_delivery_outcome(since, message_id, PQ_RECIPIENT)
+        front_output = front.stdout.read()
+        front.wait()
+    finally:
+        if front.poll() is None:
+            front.kill()
+
+    assert "\nTRACE\n" in front_output, front_output
+    supported, shares = _first_client_hello_groups(front_output.split("\nTRACE\n", 1)[1])
+    assert HYBRID_GROUP_CODE in supported, f"first ClientHello supported_groups {sorted(supported)} lacks the hybrid"
+    assert HYBRID_GROUP_CODE not in shares, f"first ClientHello sent a hybrid key share: {sorted(shares)}"
+
+    established = [
+        line for line in log if f"TLS connection established to 127.0.0.1[127.0.0.1]:{STARTTLS_FRONT_PORT}:" in line
+    ]
+    assert len(established) == 1, "".join(log)
+    key_exchange = re.search(r" key-exchange (\S+)", established[0])
+    assert key_exchange and key_exchange.group(1) == HYBRID_GROUP, established[0]

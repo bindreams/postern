@@ -1,11 +1,14 @@
-"""STARTTLS front for ``openssl s_server -trace``, run inside the mta container (``python3 - <args>``).
+"""STARTTLS front for ``openssl s_server -trace``, run inside the mta container (``python3 <this file> <args>``).
 
 Arguments: front port, s_server port, certificate, key, s_server ``-groups`` list.
 
-Starts s_server, prints ``PIDS <front pid> <s_server pid>``, listens on 127.0.0.1:<front port> and prints ``READY``. Takes one SMTP client through the greeting,
+Starts s_server, listens on 127.0.0.1:<front port> and prints ``READY``. Takes one SMTP client through the greeting,
 EHLO and STARTTLS, then splices its socket to s_server. s_server runs the TLS handshake, sends the 421 reply it was
 given on stdin, and closes the connection at stdin's end, so the client defers the delivery. Once both sides have
 closed and s_server has exited, prints ``TRACE`` followed by the s_server trace, and exits.
+
+Stdin is a lifeline: when it reaches EOF (the test's ``docker compose exec`` is gone), the front kills s_server and
+exits, so a failed test leaves nothing listening.
 """
 
 import os
@@ -56,7 +59,13 @@ def main() -> None:
         text=True,
     )
     assert server.stdin is not None and server.stdout is not None
-    print(f"PIDS {os.getpid()} {server.pid}", flush=True)
+
+    def lifeline() -> None:
+        sys.stdin.read()
+        server.kill()
+        os._exit(1)
+
+    threading.Thread(target=lifeline, daemon=True).start()
     # Read only once a client is connected: the first SSL_write completes the handshake, then end of input closes.
     server.stdin.write("421 4.3.0 starttls-front.test closing\r\n")
     server.stdin.close()

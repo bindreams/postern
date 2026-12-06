@@ -398,6 +398,7 @@ PQ_RECIPIENT = "pq@elsewhere.test"
 STARTTLS_FRONT_PORT = 10030
 STARTTLS_SERVER_PORT = 10031
 STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
+STARTTLS_FRONT_PATH = "/tmp/starttls-front.py"
 
 
 @pytest.mark.parametrize("port", [25, 587])
@@ -433,7 +434,7 @@ import json, subprocess, sys
 for line in subprocess.run(["postqueue", "-j"], check=True, capture_output=True, text=True).stdout.splitlines():
     entry = json.loads(line)
     if any(r["address"] == sys.argv[1] for r in entry["recipients"]):
-        subprocess.run(["postsuper", "-d", entry["queue_id"]], check=True)
+        subprocess.run(["postsuper", "-d", entry["queue_id"], entry["queue_name"]], check=True)
 """
 
 
@@ -472,10 +473,11 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
     after the handshake, so the delivery itself defers.
     """
     since = mta_exec("date", "+%s").stdout.strip()
-    front_pids: list[str] = []
+    mta_exec("sh", "-c", f"cat > {STARTTLS_FRONT_PATH}", stdin=STARTTLS_FRONT_SCRIPT.read_text(encoding="utf-8"))
+    # The front exits when its stdin closes, which killing this `compose exec` does.
     front = subprocess.Popen(
         compose_mta(
-            "exec", "-T", "mta", "python3", "-", str(STARTTLS_FRONT_PORT), str(STARTTLS_SERVER_PORT),
+            "exec", "-T", "mta", "python3", STARTTLS_FRONT_PATH, str(STARTTLS_FRONT_PORT), str(STARTTLS_SERVER_PORT),
             "/etc/letsencrypt/live/postern.test/fullchain.pem", "/etc/letsencrypt/live/postern.test/privkey.pem",
             HYBRID_GROUP
         ),
@@ -485,14 +487,10 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
         text=True,
     )
     try:
-        assert front.stdin is not None and front.stdout is not None
-        front.stdin.write(STARTTLS_FRONT_SCRIPT.read_text(encoding="utf-8"))
-        front.stdin.close()
+        assert front.stdout is not None
         startup = []
         while (line := front.stdout.readline()) and line.strip() != "READY":
             startup.append(line)
-            if line.startswith("PIDS "):
-                front_pids = line.split()[1:]
         assert line, "STARTTLS front exited before listening:\n" + "".join(startup)
 
         message_id = f"<pq-{uuid.uuid4().hex}@postern.test>"
@@ -509,12 +507,13 @@ def test_outbound_offers_hybrid_without_key_share_and_completes_on_it(mta_e2e_st
         front_output = front.stdout.read()
         front.wait()
     finally:
-        if front.poll() is None:
-            # Killing `compose exec` leaves the front and s_server running inside the container.
-            mta_exec("sh", "-c", f"kill {' '.join(front_pids)} 2>/dev/null; true")
-            front.kill()
-        # The delivery defers by design; a queued copy would otherwise stay for the rest of the session.
-        mta_exec("python3", "-c", _DELETE_QUEUED_FOR, PQ_RECIPIENT)
+        try:
+            if front.poll() is None:
+                front.kill()
+                front.wait()
+        finally:
+            # The delivery defers by design; a queued copy would otherwise stay for the rest of the session.
+            mta_exec("python3", "-c", _DELETE_QUEUED_FOR, PQ_RECIPIENT)
 
     assert "\nTRACE\n" in front_output, front_output
     supported, shares = _first_client_hello_groups(front_output.split("\nTRACE\n", 1)[1])

@@ -82,7 +82,7 @@ def rsa_probe_ports(mta_e2e_stack) -> Iterator[dict[int, int]]:
         yield {port: copy_port for port, (_, copy_port) in RSA_PROBE_SERVICES.items()}
     finally:
         copies = " ".join(f"127.0.0.1:{copy_port}/inet" for _, copy_port in RSA_PROBE_SERVICES.values())
-        mta_exec("sh", "-c", f"postconf -MX {copies}; rm -rf {RSA_PROBE_DIR}; postfix reload")
+        mta_exec("sh", "-c", f"set -e; postconf -MX {copies}; rm -rf {RSA_PROBE_DIR}; postfix reload")
 
 
 @pytest.mark.parametrize("port", RSA_PROBE_SERVICES)

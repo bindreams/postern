@@ -25,6 +25,8 @@
 ## publishes only loopback ports, so it can come up on a host that already runs
 ## a production stack. See test_compose_colocation.py.
 
+x-mta-submit-cidr: &mta_submit_cidr 10.234.43.0/29
+
 services:
   mta:
     build:
@@ -39,7 +41,7 @@ services:
       MTA_REQUIRE_DNSSEC: "false"
       DNS_PROVIDER: "none"
       MTA_ADMIN_EMAIL: admin@elsewhere.test
-      MTA_SUBMIT_CIDR: 10.234.43.0/29
+      MTA_SUBMIT_CIDR: *mta_submit_cidr
       SMTP_FROM: noreply@postern.test
       # Two-space-separated postfix transport table. The trailing newline matters:
       # `postmap` builds the lmdb file from this. Both domains route to the
@@ -182,11 +184,9 @@ networks:
   mta-submit:
     name: mta-submit-mta-e2e
     internal: true
-    # NOT production's 172.30.42.0/29. Must equal MTA_SUBMIT_CIDR above --
-    # mynetworks is rendered from it.
     ipam:
       config:
-        - subnet: 10.234.43.0/29
+        - subnet: *mta_submit_cidr
 
 volumes:
   postern-e2e-data:

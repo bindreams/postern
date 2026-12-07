@@ -121,6 +121,21 @@ provisioner that cannot reach its DNS provider blocks startup rather than degrad
 and `deploy.sh` will sit in `compose up` until it resolves. `deploy.sh` prints this
 notice up front whenever the provisioner is in the active profile set.
 
+### Upgrading to the `10.234.42.0/29` mail-submission subnet
+
+The `mta-submit` network moved from `172.30.42.0/29` to `10.234.42.0/29`, outside Docker's built-in address pools. `deploy.sh` recreates the network with the new subnet (measured with Docker Compose 5.6.1 and 5.8.1). After the deploy, check it:
+
+```bash
+docker network inspect --format '{{(index .IPAM.Config 0).Subnet}}' mta-submit   # must print 10.234.42.0/29
+```
+
+If it still prints `172.30.42.0/29`, the mta rejects the portal's mail (`554 5.7.1`) and no login code is sent. Recreate the network; the portal and every tunnel are down from the `down` until `deploy.sh` finishes:
+
+```bash
+docker compose down
+scripts/deploy.sh
+```
+
 ### Upgrading to a tunnel network with IPv6
 
 Postern creates the `shadowsocks` network with IPv6. A deployment whose network was created before that must recreate it

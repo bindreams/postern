@@ -342,13 +342,13 @@ class TestResolveRequiredAutoExternal:
 
 # local_validating_resolver ============================================================================================
 class _ValidatingStub(socketserver.BaseRequestHandler):
-    """Answers every query with an SOA, setting AD only when the query sets DO, as Unbound does (RFC 6840 §5.7)."""
+    """Answers every query with an SOA, setting AD only when the query sets DO."""
 
     def handle(self):
         data, sock = self.request
         query = dns.message.from_wire(data)
         response = dns.message.make_response(query)
-        response.answer.append(dns.rrset.from_text(query.question[0].name, 300, "IN", "SOA", "ns. host. 1 2 3 4 5"), )
+        response.answer.append(dns.rrset.from_text(query.question[0].name, 300, "IN", "SOA", "ns. host. 1 2 3 4 5"))
         if query.ednsflags & dns.flags.DO:
             response.flags |= dns.flags.AD
         sock.sendto(response.to_wire(), self.client_address)

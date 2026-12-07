@@ -123,13 +123,13 @@ notice up front whenever the provisioner is in the active profile set.
 
 ### Upgrading to the `10.234.42.0/29` mail-submission subnet
 
-The `mta-submit` network moved from `172.30.42.0/29` to `10.234.42.0/29`, outside Docker's built-in address pools. `deploy.sh` recreates the network with the new subnet (measured with Docker Compose 5.6.1 and 5.8.1). After the deploy, check it:
+The `mta-submit` network moved from `172.30.42.0/29` to `10.234.42.0/29`, outside Docker's built-in address pools. With Docker Compose 5.8.1, `deploy.sh` recreates the network with the new subnet. Docker Compose 5.6.1 cannot recreate it while the mta and portal are attached: `deploy.sh` stops with `network mta-submit has active endpoints`, and the stack keeps running the previous images. After the deploy, check the subnet:
 
 ```bash
 docker network inspect --format '{{(index .IPAM.Config 0).Subnet}}' mta-submit   # must print 10.234.42.0/29
 ```
 
-If it still prints `172.30.42.0/29`, the mta rejects the portal's mail (`554 5.7.1`) and no login code is sent. Recreate the network; the portal and every tunnel are down from the `down` until `deploy.sh` finishes:
+If `deploy.sh` stopped with that error, or the check prints `172.30.42.0/29` (the mta then rejects the portal's mail with `554 5.7.1` and no login code is sent), recreate the network; the portal and every tunnel are down from the `down` until `deploy.sh` finishes:
 
 ```bash
 docker compose down

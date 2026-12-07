@@ -87,7 +87,7 @@ dig +dnssec DS <your-domain>
 
 `MTA_REQUIRE_DNSSEC` is a tri-state with default `auto`:
 
-- `auto` (default) — at startup, the mta probes whether your sending domain is DNSSEC-signed. If yes, the AD-bit check is enforced (mta refuses to start if the AD bit is missing). If no, the startup check is skipped, but Unbound continues to validate at runtime for DANE on outbound TLS. Most operators want this.
+- `auto` (default) — at startup, the mta probes whether your sending domain is DNSSEC-signed. If yes, the AD-bit check is enforced (mta refuses to start if the AD bit is missing). If no, the startup check is skipped, but Unbound continues to validate at runtime for DANE on outbound TLS. If Unbound gives no answer for the domain within 30 seconds, the mta refuses to start and logs `DNSSEC auto-detect: local Unbound gave no answer`: check that the container can reach DNS servers on port 53. Most operators want this.
 - `true` — always require. The mta refuses to start when the AD bit is missing, even on unsigned domains. Use this for fail-closed production where an unsigned-domain misconfiguration must be caught loudly.
 - `false` — skip the startup check entirely. Use only for dev / CI.
 

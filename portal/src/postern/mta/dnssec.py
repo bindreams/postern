@@ -66,7 +66,7 @@ class ProbeFailed(Exception):
     """The auto-detect probe got no answer from the local resolver before its deadline."""
 
     def __init__(self, domain: str, deadline_s: float):
-        super().__init__(domain, deadline_s)
+        super().__init__(f"no answer for {domain} by the {deadline_s:g} s probe deadline")
         self.domain = domain
         self.deadline_s = deadline_s
 
@@ -145,8 +145,9 @@ def _soa_response(resolver: dns.resolver.Resolver, domain: str) -> dns.message.M
     transient failures (SERVFAIL while Unbound's trust chain warms, timeouts)
     propagate as ``dns.exception.DNSException`` for the caller to retry/report.
 
-    The query carries the DO bit whatever ``resolver`` is configured with: a validating resolver sets AD only on
-    replies to queries with DO or AD (RFC 6840 §5.7), so without it every zone reads as unsigned.
+    The query uses its own EDNS settings (DO bit, 1232-byte payload) and no cache, whatever ``resolver`` is configured
+    with: a validating resolver sets AD only on replies to queries with DO or AD (RFC 6840 §5.7), so a query or cached
+    answer without DO reads every zone as unsigned.
 
     The query is an absolute name with ``search=False`` so the response set is
     exactly the queried name -- a caller resolver with a search list would
@@ -155,6 +156,7 @@ def _soa_response(resolver: dns.resolver.Resolver, domain: str) -> dns.message.M
     """
     name = dns.name.from_text(domain)  # absolute (default origin = root)
     resolver = copy.copy(resolver)
+    resolver.cache = None
     resolver.use_edns(0, dns.flags.DO, 1232)
     try:
         return resolver.resolve(name, "SOA", raise_on_no_answer=False, search=False).response

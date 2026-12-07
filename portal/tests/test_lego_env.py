@@ -205,7 +205,7 @@ def test_every_run_keeps_domains_exact_and_hands_lego_no_timing_decision(monkeyp
 
 @pytest.mark.parametrize("force", [True, False])
 def test_every_run_awaits_only_the_authoritative_nameservers(monkeypatch, force):
-    """A host resolver that negative-cached the challenge name hides the TXT record past lego's timeout (issue #364)."""
+    """A host resolver that negative-cached the challenge name hides the TXT record past lego's timeout."""
     argv = _runner_argv(monkeypatch, force=force)
     assert "--dns.propagation.disable-rns" in argv
     assert "--dns.propagation.disable-ans" not in argv

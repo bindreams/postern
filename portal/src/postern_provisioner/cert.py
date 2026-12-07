@@ -92,7 +92,8 @@ class LegoRunner:
         in). ARI is off (`--ari-disable`) and so is the pre-renewal sleep (`--no-random-sleep`), so the due date is
         Postern's. lego waits for the challenge record on the zone's authoritative nameservers only
         (`--dns.propagation.disable-rns`): a host resolver that negative-cached the name hides it for the SOA
-        negative TTL, which can outlast the provider's propagation timeout (Cloudflare's is 120 s).
+        negative TTL, which can outlast the provider's propagation timeout. CI never runs this wait: the flag is
+        checked only against `lego run --help` (test_mta.py), so a real issuance is its first exercise.
         """
         cfg = lego_env.lego_config(settings.dns_provider, self.env)
         run_env = dict(self.env)

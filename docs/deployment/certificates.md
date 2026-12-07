@@ -54,7 +54,7 @@ docker compose exec portal postern cert show
 ### What happens on first start
 
 1. The provisioner starts, runs DKIM init, then enters the cert state machine: `NO_CERT → ISSUING`.
-1. Lego runs DNS-01 — it talks to the DNS provider directly (no nginx required).
+1. Lego runs DNS-01 — it talks to the DNS provider directly (no nginx required). It then waits until every authoritative nameserver of the zone serves the challenge record, querying them directly, so the provisioner needs outbound DNS (port 53) to them. The host's own resolver is not consulted for this, so a cached "no such name" answer there cannot stall issuance.
 1. Cert files are written via symlink-flip to `/etc/letsencrypt/live/<domain>/`. State → `INSTALLED`; the healthcheck flips healthy.
 1. nginx and mta start (they were waiting on `depends_on: condition: service_healthy`).
 1. The provisioner ticks every 60 minutes thereafter; it renews when `not_after - now < 30 days` (`CERT_RENEWAL_DAYS_BEFORE_EXPIRY` — must stay shorter than cert validity, currently 90 days for LE).

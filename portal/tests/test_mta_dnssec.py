@@ -293,7 +293,7 @@ class TestResolveRequiredAutoLocal:
         assert all(s == 0.5 for s in sleep_calls)
         assert resolver.resolve.call_count == 3
 
-    def test_returns_false_when_deadline_elapses_with_only_exceptions(self, monkeypatch, caplog):
+    def test_raises_when_deadline_elapses_with_only_exceptions(self, monkeypatch):
         resolver = MagicMock()
         resolver.resolve.side_effect = dns.exception.DNSException("SERVFAIL forever")
         monkeypatch.setattr(dnssec.time, "sleep", lambda _s: None)
@@ -301,15 +301,11 @@ class TestResolveRequiredAutoLocal:
         ticks = iter([0.0, 9999.0, 9999.0, 9999.0])
         monkeypatch.setattr(dnssec.time, "monotonic", lambda: next(ticks))
 
-        with caplog.at_level(logging.WARNING, logger=dnssec.logger.name):
-            result = dnssec.resolve_required(
-                "auto",
-                "example.com",
-                resolver=resolver,
-                deadline_s=30.0,
-            )
-        assert result is False
-        assert any("SOA lookup" in r.message and "failed" in r.message for r in caplog.records)
+        # No answer is not "unsigned": deciding that would let anyone who delays the lookup switch enforcement off.
+        with pytest.raises(dnssec.ProbeFailed) as raised:
+            dnssec.resolve_required("auto", "example.com", resolver=resolver, deadline_s=30.0)
+        assert raised.value.domain == "example.com"
+        assert isinstance(raised.value.__cause__, dns.exception.DNSException)
 
 
 class TestResolveRequiredAutoExternal:
@@ -340,7 +336,7 @@ class TestResolveRequiredAutoExternal:
         assert result is False
 
 
-# local_validating_resolver ============================================================================================
+# AD read against a resolver that sets AD only for DO ==================================================================
 class _ValidatingStub(socketserver.BaseRequestHandler):
     """Answers every query with an SOA, setting AD only when the query sets DO."""
 
@@ -365,6 +361,9 @@ def validating_stub():
     server.server_close()
 
 
-def test_local_validating_resolver_sees_ad_from_a_resolver_that_sets_it_only_for_do(validating_stub):
-    resolver = dnssec.local_validating_resolver("127.0.0.1", port=validating_stub)
+def test_auto_sees_ad_from_a_resolver_that_sets_it_only_for_do(validating_stub):
+    # A plain resolver sends no DO; the AD reader must ask for DNSSEC itself.
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = ["127.0.0.1"]
+    resolver.port = validating_stub
     assert dnssec.resolve_required("auto", "example.com", resolver=resolver) is True

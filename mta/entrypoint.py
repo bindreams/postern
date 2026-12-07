@@ -257,6 +257,7 @@ async def reload_watcher(opendkim_proc: subprocess.Popen, poll_seconds: float = 
 
 # Main =================================================================================================================
 def main() -> NoReturn:
+    import dns.resolver
     from postern_mta import dnssec
 
     domain = _require("DOMAIN")
@@ -348,8 +349,16 @@ def main() -> NoReturn:
         # Build the validating-Unbound resolver once and reuse it for both the
         # auto-detect probe and verify_dns() (every per-record check inside
         # mta_dns.verify shares this resolver).
-        local_resolver = dnssec.local_validating_resolver("127.0.0.1")
-        require_dnssec = dnssec.resolve_required(require_dnssec_setting, domain, resolver=local_resolver)
+        local_resolver = dns.resolver.Resolver(configure=False)
+        local_resolver.nameservers = ["127.0.0.1"]
+        local_resolver.lifetime = 10.0
+        try:
+            require_dnssec = dnssec.resolve_required(require_dnssec_setting, domain, resolver=local_resolver)
+        except dnssec.ProbeFailed as e:
+            die(
+                f"DNSSEC auto-detect: local Unbound gave no answer for {e.domain} in {e.deadline_s:g} s "
+                f"({e.__cause__}); cannot tell whether to enforce DNSSEC"
+            )
         verify_dns(domain, admin_email, require_dnssec, resolver=local_resolver)
         logger.info("DNS verification passed")
 

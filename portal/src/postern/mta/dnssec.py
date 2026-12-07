@@ -9,6 +9,7 @@ Two consumers:
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from typing import Literal
@@ -61,18 +62,13 @@ def check(domain: str, *, resolvers: tuple[str, ...] = PUBLIC_VALIDATING_RESOLVE
     return failures
 
 
-def local_validating_resolver(address: str, *, port: int = 53) -> dns.resolver.Resolver:
-    """A resolver for the validating resolver at ``address`` whose answers carry its AD bit.
+class ProbeFailed(Exception):
+    """The auto-detect probe got no answer from the local resolver before its deadline."""
 
-    A validating resolver sets AD only on replies to queries with the DO or AD bit (RFC 6840 §5.7); without either,
-    every answer reads as unsigned.
-    """
-    resolver = dns.resolver.Resolver(configure=False)
-    resolver.nameservers = [address]
-    resolver.port = port
-    resolver.lifetime = 10.0
-    resolver.use_edns(0, dns.flags.DO, 1232)
-    return resolver
+    def __init__(self, domain: str, deadline_s: float):
+        super().__init__(domain, deadline_s)
+        self.domain = domain
+        self.deadline_s = deadline_s
 
 
 def parse_setting(raw: object) -> bool | Literal["auto"]:
@@ -113,7 +109,8 @@ def resolve_required(
     - ``"auto"`` + ``resolver=None``: use :func:`check` public consensus;
       ``True`` iff ``check()`` returns no failures.
 
-    On indeterminate / errored probes returns ``False`` with a logged warning.
+    Raises :class:`ProbeFailed` when the local resolver gives no answer before ``deadline_s``: no answer is not
+    "unsigned". A failed external consensus check returns ``False`` with a logged warning.
     The runtime DANE validation done by Unbound on outbound mail is unaffected
     by this return value -- this only gates the *startup safety check*.
     """
@@ -148,12 +145,17 @@ def _soa_response(resolver: dns.resolver.Resolver, domain: str) -> dns.message.M
     transient failures (SERVFAIL while Unbound's trust chain warms, timeouts)
     propagate as ``dns.exception.DNSException`` for the caller to retry/report.
 
+    The query carries the DO bit whatever ``resolver`` is configured with: a validating resolver sets AD only on
+    replies to queries with DO or AD (RFC 6840 §5.7), so without it every zone reads as unsigned.
+
     The query is an absolute name with ``search=False`` so the response set is
     exactly the queried name -- a caller resolver with a search list would
     otherwise expand a relative name into several denials and the AD read would
     be ambiguous.
     """
     name = dns.name.from_text(domain)  # absolute (default origin = root)
+    resolver = copy.copy(resolver)
+    resolver.use_edns(0, dns.flags.DO, 1232)
     try:
         return resolver.resolve(name, "SOA", raise_on_no_answer=False, search=False).response
     except dns.resolver.NXDOMAIN as e:
@@ -192,12 +194,7 @@ def _resolve_local(
         except dns.exception.DNSException as e:
             last_error = e
             if time.monotonic() >= deadline:
-                logger.warning(
-                    "DNSSEC auto-detect: SOA lookup for %s failed (%s). Not enforcing this run.",
-                    domain,
-                    last_error,
-                )
-                return False
+                raise ProbeFailed(domain, deadline_s) from last_error
             time.sleep(poll_interval_s)
             continue
         if response.flags & dns.flags.AD:

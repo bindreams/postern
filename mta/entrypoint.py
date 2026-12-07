@@ -96,8 +96,8 @@ def regenerate_opendkim_tables(state: dict) -> None:
     # "internal"); everything else is verify-only. The portal submits from the
     # mta-submit subnet, which must be listed here or every outbound message
     # leaves unsigned. MTA_SUBMIT_CIDR is the same env the main.cf rendering
-    # consumes for `mynetworks`.
-    submit_cidr = os.environ.get("MTA_SUBMIT_CIDR", "172.30.42.0/29").strip()
+    # consumes for `mynetworks`; main() refuses to start without it.
+    submit_cidr = os.environ["MTA_SUBMIT_CIDR"].strip()
     trustedhosts = f"127.0.0.1\nlocalhost\n{submit_cidr}\n"
     Path("/etc/opendkim/KeyTable").write_text(keytable + "\n", encoding="utf-8")
     Path("/etc/opendkim/SigningTable").write_text(signingtable, encoding="utf-8")
@@ -278,7 +278,9 @@ def main() -> NoReturn:
     admin_email = os.environ.get("MTA_ADMIN_EMAIL", "").strip()
     bounce_local_part = (parseaddr(os.environ.get("SMTP_FROM", ""))[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
     dkim_selector_prefix = os.environ.get("MTA_DKIM_SELECTOR_PREFIX", "s")
-    mta_submit_cidr = os.environ.get("MTA_SUBMIT_CIDR", "172.30.42.0/29")
+    mta_submit_cidr = os.environ.get("MTA_SUBMIT_CIDR", "").strip()
+    if not mta_submit_cidr:
+        die("MTA_SUBMIT_CIDR is required: the subnet of the mta-submit network, which Postfix trusts for relay")
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
 
     if verify_dns_enabled:

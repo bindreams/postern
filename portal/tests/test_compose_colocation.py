@@ -43,29 +43,12 @@ from ._compose import (
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SUBMIT_ALIAS = "mta-submit"
 
-
-def test_production_mta_submit_subnet_is_the_documented_literal():
-    """Production's /29 is mta/entrypoint.py's MTA_SUBMIT_CIDR fallback, so
-    moving it is a cross-repo change, not an edit. (CLAUDE.md's and testing.md's
-    own prose copies of this literal are checked separately, in
-    test_docs_quote_the_current_e2e_mta_submit_subnets_and_port.)
-
-    Deliberately overlaps test_pinned_subnet_inventory_is_complete, which would
-    also red on a change here: that one says "a pinned subnet moved, go look",
-    this one names the one out-of-repo-tree place that has to move with it.
-    The subnet <-> CIDR <-> mynetworks agreement is checked for this file and
-    every overlay by test_every_compose_file_agrees_on_its_own_mynetworks_chain.
-    """
-    subnet = production_mta_submit_subnet()
-    assert subnet == "172.30.42.0/29", f"unexpected production mta-submit subnet {subnet!r}"
-
-
 # Submission chain (subnet <-> MTA_SUBMIT_CIDR <-> mynetworks) =========================================================
 # Overlays that deliberately inherit half the submission config from a base file
 # (a `mta-submit` network with no MTA_SUBMIT_CIDR, or the reverse). EXEMPT list,
 # not an opt-in one: every other compose file must carry both halves, because
 # load_compose does no Compose merge and a standalone file missing either half
-# silently falls back to mta/entrypoint.py's default CIDR and breaks submission.
+# leaves the mta without MTA_SUBMIT_CIDR, which it refuses to start without.
 _PARTIAL_SUBMISSION_OVERLAYS: frozenset[Path] = frozenset()
 
 # Compose coerces a YAML-*quoted* boolean through the same legacy spellings
@@ -193,8 +176,8 @@ def _check_submission_chain(path: Path, *, exempt: frozenset[Path]) -> str | Non
         f"file, add it to _PARTIAL_SUBMISSION_OVERLAYS."
     )
     assert cidr is not None, (
-        f"{rel}: pins a {SUBMIT_ALIAS} subnet but sets no MTA_SUBMIT_CIDR, so mta falls back to "
-        f"entrypoint.py's default and mynetworks won't match. If this file inherits the env from a "
+        f"{rel}: pins a {SUBMIT_ALIAS} subnet but sets no MTA_SUBMIT_CIDR, so the mta refuses to "
+        f"start. If this file inherits the env from a "
         f"base file, add it to _PARTIAL_SUBMISSION_OVERLAYS."
     )
     assert cidr == subnet, (
@@ -299,12 +282,29 @@ def test_pinned_subnet_inventory_is_complete():
     host. The disjointness guard below does the actual enforcement."""
     inventory = {(repo_relative(p), key, str(net)) for p in ALL_COMPOSE_FILES() for key, _, net in _pinned_subnets(p)}
     assert inventory == {
-        ("compose.yaml", "mta-submit", "172.30.42.0/29"),
+        ("compose.yaml", "mta-submit", "10.234.42.0/29"),
         ("portal/tests/e2e/e2e-mta.compose.yaml", "default", "10.234.45.0/24"),
         ("portal/tests/e2e/e2e-mta.compose.yaml", "mta-submit", "10.234.43.0/29"),
         ("portal/tests/e2e/e2e-mta-real.compose.yaml", "default", "10.234.46.0/24"),
         ("portal/tests/e2e/e2e-mta-real.compose.yaml", "mta-submit", "10.234.44.0/29"),
     }, f"the set of IPAM-pinned subnets changed: {sorted(inventory)!r}"
+
+
+# Docker's built-in default address pools (daemon.json sets no `default-address-pools`): 172.17-31.0.0/16 as /16s, then
+# 192.168.0.0/16 as /20s. A network created without a subnet takes the first free block.
+_DOCKER_DEFAULT_POOLS = (
+    *(ipaddress.ip_network(f"172.{n}.0.0/16") for n in range(17, 32)), ipaddress.ip_network("192.168.0.0/16")
+)
+
+
+def test_no_pinned_subnet_lies_in_dockers_default_address_pools():
+    """Any other project's network on the host can be handed a block from these pools while this stack is down, after
+    which a pinned subnet inside it can never be created again (issue #361)."""
+    inside = [
+        f"{repo_relative(p)}: {key} {net}" for p in ALL_COMPOSE_FILES() for key, _, net in _pinned_subnets(p)
+        if any(net.version == pool.version and net.overlaps(pool) for pool in _DOCKER_DEFAULT_POOLS)
+    ]
+    assert not inside, "pinned subnets inside Docker's default address pools:\n" + "\n".join(inside)
 
 
 def test_unpinned_e2e_networks_are_exactly_the_documented_residual():
@@ -512,7 +512,7 @@ def _find_subnet_overlaps(entries: list[_SubnetEntry]) -> list[str]:
 def test_pinned_subnets_are_pairwise_disjoint():
     """Docker refuses to create a network overlapping an existing one, so two
     stacks pinning the same range cannot both be up. Compared as networks, not
-    strings: a 172.30.42.0/24 that *contains* production's /29 is just as fatal
+    strings: a 10.234.42.0/24 that *contains* production's /29 is just as fatal
     as an exact duplicate and a string compare would miss it.
 
     Only sees IPAM-*pinned* subnets. A dynamically allocated network can still
@@ -1574,8 +1574,7 @@ def test_docs_quote_the_current_e2e_mta_submit_subnets_and_port():
     overlays' `default`-network subnets by value. Nothing else pins those
     numbers against the compose files -- CLAUDE.md sits outside
     test_docs.py's MUST_KEEP_CODE scan (DOCS_DIR is docs/ only). Without
-    this, `test_pinned_subnet_inventory_is_complete` and
-    `test_production_mta_submit_subnet_is_the_documented_literal` would
+    this, `test_pinned_subnet_inventory_is_complete` would
     force a future subnet move to update the *tests*, but the prose in
     these two files could still go stale silently."""
     production_subnet = production_mta_submit_subnet()

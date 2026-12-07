@@ -24,6 +24,9 @@
 ## callout/MX reachability, and which side loses if both stacks come up at
 ## once) and issue #223 for a fully hermetic replacement.
 
+# Aliased into both the mta's MTA_SUBMIT_CIDR and networks.mta-submit's IPAM pin.
+x-mta-submit-cidr: &mta_submit_cidr 10.234.44.0/29
+
 services:
   mta:
     build:
@@ -37,7 +40,7 @@ services:
       MTA_VERIFY_DNS: "true"
       MTA_REQUIRE_DNSSEC: ${MTA_TEST_REQUIRE_DNSSEC:-false}
       MTA_ADMIN_EMAIL: ${MTA_TEST_ADMIN_EMAIL:?MTA_TEST_ADMIN_EMAIL must be set}
-      MTA_SUBMIT_CIDR: 10.234.44.0/29
+      MTA_SUBMIT_CIDR: *mta_submit_cidr
       SMTP_FROM: noreply@${MTA_TEST_DOMAIN}
       # NO MTA_E2E_TRANSPORT_OVERRIDE -- delivery uses real DNS + real outbound 25.
       # No DNS provider credentials: the mta reads none (only the provisioner does).
@@ -223,11 +226,9 @@ networks:
   mta-submit:
     name: mta-submit-mta-real
     internal: true
-    # Distinct from BOTH production's 172.30.42.0/29 and e2e-mta's
-    # 10.234.43.0/29. Must equal MTA_SUBMIT_CIDR above.
     ipam:
       config:
-        - subnet: 10.234.44.0/29
+        - subnet: *mta_submit_cidr
 
 volumes:
   postern-e2e-data:

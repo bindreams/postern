@@ -13,7 +13,6 @@ when the provisioner advances the rotation state machine.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
 import os
@@ -266,7 +265,7 @@ async def reload_watcher(opendkim_proc: subprocess.Popen, submit_cidr: str, poll
 
 # Main =================================================================================================================
 def main() -> NoReturn:
-    from postern_mta import dnssec, interfaces
+    from postern_mta import dnssec
 
     domain = _require("DOMAIN")
     verify_dns_enabled = _bool_env("MTA_VERIFY_DNS", default=True)
@@ -279,13 +278,6 @@ def main() -> NoReturn:
     bounce_local_part = (parseaddr(os.environ.get("SMTP_FROM", ""))[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
     dkim_selector_prefix = os.environ.get("MTA_DKIM_SELECTOR_PREFIX", "s")
     mta_submit_cidr = _require("MTA_SUBMIT_CIDR")
-    # Postfix relays only for this subnet. A mta-submit network left on another subnet (not recreated on upgrade)
-    # would have every submission rejected while the container reports healthy.
-    if not interfaces.attached_to(ipaddress.ip_network(mta_submit_cidr)):
-        die(
-            f"no interface of this container is in MTA_SUBMIT_CIDR={mta_submit_cidr}: the mta-submit network has "
-            "another subnet. Recreate it: docker compose down, then scripts/deploy.sh"
-        )
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
 
     if verify_dns_enabled:

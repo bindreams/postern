@@ -48,7 +48,7 @@ SUBMIT_ALIAS = "mta-submit"
 # (a `mta-submit` network with no MTA_SUBMIT_CIDR, or the reverse). EXEMPT list,
 # not an opt-in one: every other compose file must carry both halves, because
 # load_compose does no Compose merge and a standalone file missing either half
-# leaves the mta without MTA_SUBMIT_CIDR, which it refuses to start without.
+# leaves the mta without MTA_SUBMIT_CIDR, so it refuses to start.
 _PARTIAL_SUBMISSION_OVERLAYS: frozenset[Path] = frozenset()
 
 # Compose coerces a YAML-*quoted* boolean through the same legacy spellings
@@ -300,7 +300,7 @@ _DOCKER_DEFAULT_POOLS = (
 
 def test_no_pinned_subnet_lies_in_dockers_default_address_pools():
     """Any other project's network on the host can be handed a block from these pools while this stack is down, after
-    which a pinned subnet inside it can never be created again (issue #361)."""
+    which a pinned subnet inside it can never be created again."""
     inside = [
         f"{repo_relative(p)}: {key} {net}" for p in ALL_COMPOSE_FILES() for key, _, net in _pinned_subnets(p)
         if any(net.version == pool.version and net.overlaps(pool) for pool in _DOCKER_DEFAULT_POOLS)

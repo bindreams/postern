@@ -24,7 +24,6 @@
 ## callout/MX reachability, and which side loses if both stacks come up at
 ## once) and issue #223 for a fully hermetic replacement.
 
-# Aliased into both the mta's MTA_SUBMIT_CIDR and networks.mta-submit's IPAM pin.
 x-mta-submit-cidr: &mta_submit_cidr 10.234.44.0/29
 
 services:

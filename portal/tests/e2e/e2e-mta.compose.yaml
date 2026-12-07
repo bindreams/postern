@@ -25,7 +25,6 @@
 ## publishes only loopback ports, so it can come up on a host that already runs
 ## a production stack. See test_compose_colocation.py.
 
-# Aliased into both the mta's MTA_SUBMIT_CIDR and networks.mta-submit's IPAM pin.
 x-mta-submit-cidr: &mta_submit_cidr 10.234.43.0/29
 
 services:

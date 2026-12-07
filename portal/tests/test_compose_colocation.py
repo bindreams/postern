@@ -290,8 +290,9 @@ def test_pinned_subnet_inventory_is_complete():
     }, f"the set of IPAM-pinned subnets changed: {sorted(inventory)!r}"
 
 
-# Docker's built-in default address pools: 172.17-31.0.0/16 as /16s, then 192.168.0.0/16 as /20s. A host whose daemon.json
-# sets `default-address-pools` is a stated limit in docs/deployment/email.md. A network created without a subnet takes the first free block.
+# Docker's built-in default address pools: 172.17-31.0.0/16 as /16s, then 192.168.0.0/16 as /20s. Custom
+# `default-address-pools` and swarm pools are production's stated limit in docs/deployment/email.md. A network created
+# without a subnet takes the first free block.
 _DOCKER_DEFAULT_POOLS = (
     *(ipaddress.ip_network(f"172.{n}.0.0/16") for n in range(17, 32)), ipaddress.ip_network("192.168.0.0/16")
 )
@@ -513,8 +514,8 @@ def test_pinned_subnets_are_pairwise_disjoint():
     strings: a 10.234.42.0/24 that *contains* production's /29 is just as fatal
     as an exact duplicate and a string compare would miss it.
 
-    Only sees IPAM-*pinned* subnets; dynamically allocated networks are kept
-    off them by test_no_pinned_subnet_lies_in_dockers_default_address_pools.
+    Only sees IPAM-*pinned* subnets; test_no_pinned_subnet_lies_in_dockers_default_address_pools
+    keeps them out of Docker's built-in pools.
     """
     prod_entries = [(p, key, name, net) for p in PRODUCTION_COMPOSE_FILES() for key, name, net in _pinned_subnets(p)]
     e2e_entries = [(p, key, name, net) for p in E2E_COMPOSE_FILES() for key, name, net in _pinned_subnets(p)]

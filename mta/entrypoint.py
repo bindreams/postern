@@ -78,7 +78,7 @@ def render_template(name: str, dest: Path, **vars: str) -> None:
     dest.write_text(rendered, encoding="utf-8")
 
 
-def regenerate_opendkim_tables(state: dict) -> None:
+def regenerate_opendkim_tables(state: dict, submit_cidr: str) -> None:
     """Re-emit /etc/opendkim/{KeyTable,SigningTable,TrustedHosts} from rotation state."""
     selectors: list[str] = state.get("active_selectors", [])
     if not selectors:
@@ -95,9 +95,8 @@ def regenerate_opendkim_tables(state: dict) -> None:
     # opendkim only signs mail from sources in TrustedHosts (treated as
     # "internal"); everything else is verify-only. The portal submits from the
     # mta-submit subnet, which must be listed here or every outbound message
-    # leaves unsigned. MTA_SUBMIT_CIDR is the same env the main.cf rendering
-    # consumes for `mynetworks`; main() refuses to start without it.
-    submit_cidr = os.environ["MTA_SUBMIT_CIDR"].strip()
+    # leaves unsigned. `submit_cidr` is the MTA_SUBMIT_CIDR the main.cf rendering
+    # consumes for `mynetworks`.
     trustedhosts = f"127.0.0.1\nlocalhost\n{submit_cidr}\n"
     Path("/etc/opendkim/KeyTable").write_text(keytable + "\n", encoding="utf-8")
     Path("/etc/opendkim/SigningTable").write_text(signingtable, encoding="utf-8")
@@ -229,7 +228,7 @@ def start_opendkim() -> subprocess.Popen:
 
 
 # Reload watcher (background) ==========================================================================================
-async def reload_watcher(opendkim_proc: subprocess.Popen, poll_seconds: float = 5.0) -> None:
+async def reload_watcher(opendkim_proc: subprocess.Popen, submit_cidr: str, poll_seconds: float = 5.0) -> None:
     """Dispatch trigger files to handlers.
 
     .reload-opendkim   provisioner -> mta: HUP opendkim, re-render KeyTable/SigningTable
@@ -243,7 +242,7 @@ async def reload_watcher(opendkim_proc: subprocess.Popen, poll_seconds: float = 
         if RELOAD_TRIGGER.exists():
             try:
                 state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-                regenerate_opendkim_tables(state)
+                regenerate_opendkim_tables(state, submit_cidr)
                 opendkim_proc.send_signal(signal.SIGHUP)
                 logger.info("opendkim reloaded after rotation")
             except (OSError, json.JSONDecodeError) as e:
@@ -278,9 +277,7 @@ def main() -> NoReturn:
     admin_email = os.environ.get("MTA_ADMIN_EMAIL", "").strip()
     bounce_local_part = (parseaddr(os.environ.get("SMTP_FROM", ""))[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
     dkim_selector_prefix = os.environ.get("MTA_DKIM_SELECTOR_PREFIX", "s")
-    mta_submit_cidr = os.environ.get("MTA_SUBMIT_CIDR", "").strip()
-    if not mta_submit_cidr:
-        die("MTA_SUBMIT_CIDR is required: the subnet of the mta-submit network, which Postfix trusts for relay")
+    mta_submit_cidr = _require("MTA_SUBMIT_CIDR")
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
 
     if verify_dns_enabled:
@@ -342,7 +339,7 @@ def main() -> NoReturn:
         os.chmod(secret_path, 0o600)
         shutil.chown(secret_path, user="opendkim", group="opendkim")
 
-    regenerate_opendkim_tables(state)
+    regenerate_opendkim_tables(state, mta_submit_cidr)
 
     # /etc/resolv.conf -> Unbound. Some Alpine images ship a default resolv.conf
     # we need to overwrite (read_only:false in compose for this reason).
@@ -366,7 +363,7 @@ def main() -> NoReturn:
 
     # Spawn the reload watcher in a background thread (asyncio.run blocks until cancelled).
     def _watcher_thread() -> None:
-        asyncio.run(reload_watcher(opendkim_proc))
+        asyncio.run(reload_watcher(opendkim_proc, mta_submit_cidr))
 
     threading.Thread(target=_watcher_thread, daemon=True).start()
 

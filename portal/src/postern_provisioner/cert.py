@@ -90,7 +90,9 @@ class LegoRunner:
         tells that from a run that wrote nothing by the leaf's serial, and installs it once validated.
         `--force-cert-domains` keeps the SAN set exactly `--domains` (lego otherwise merges the old certificate's names
         in). ARI is off (`--ari-disable`) and so is the pre-renewal sleep (`--no-random-sleep`), so the due date is
-        Postern's.
+        Postern's. lego waits for the challenge record on the zone's authoritative nameservers only
+        (`--dns.propagation.disable-rns`): a host resolver that negative-cached the name would hide it for the SOA
+        negative TTL, far past lego's propagation timeout.
         """
         cfg = lego_env.lego_config(settings.dns_provider, self.env)
         run_env = dict(self.env)
@@ -108,6 +110,7 @@ class LegoRunner:
             f"*.{settings.domain}",
             "--dns",
             cfg.dns_slug,
+            "--dns.propagation.disable-rns",
             "--server",
             settings.cert_acme_directory,
             "--key-type",

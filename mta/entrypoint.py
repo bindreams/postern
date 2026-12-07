@@ -132,15 +132,6 @@ def postmap_hash(path: Path) -> None:
 
 
 # DNS verification =====================================================================================================
-def build_local_resolver() -> dns.resolver.Resolver:
-    """Construct a dns.resolver.Resolver pointed at the local validating Unbound."""
-    import dns.resolver as _resolver
-    resolver = _resolver.Resolver(configure=False)
-    resolver.nameservers = ["127.0.0.1"]
-    resolver.lifetime = 10.0
-    return resolver
-
-
 def verify_dns(
     domain: str,
     admin_email: str,
@@ -357,7 +348,7 @@ def main() -> NoReturn:
         # Build the validating-Unbound resolver once and reuse it for both the
         # auto-detect probe and verify_dns() (every per-record check inside
         # mta_dns.verify shares this resolver).
-        local_resolver = build_local_resolver()
+        local_resolver = dnssec.local_validating_resolver("127.0.0.1")
         require_dnssec = dnssec.resolve_required(require_dnssec_setting, domain, resolver=local_resolver)
         verify_dns(domain, admin_email, require_dnssec, resolver=local_resolver)
         logger.info("DNS verification passed")

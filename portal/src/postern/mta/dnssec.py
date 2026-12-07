@@ -61,6 +61,20 @@ def check(domain: str, *, resolvers: tuple[str, ...] = PUBLIC_VALIDATING_RESOLVE
     return failures
 
 
+def local_validating_resolver(address: str, *, port: int = 53) -> dns.resolver.Resolver:
+    """A resolver for the validating resolver at ``address`` whose answers carry its AD bit.
+
+    A validating resolver sets AD only on replies to queries with the DO bit (RFC 6840 §5.7); without DO every answer
+    reads as unsigned.
+    """
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = [address]
+    resolver.port = port
+    resolver.lifetime = 10.0
+    resolver.use_edns(0, dns.flags.DO, 1232)
+    return resolver
+
+
 def parse_setting(raw: object) -> bool | Literal["auto"]:
     """Normalize an env-var or programmatic input to ``bool | "auto"``.
 

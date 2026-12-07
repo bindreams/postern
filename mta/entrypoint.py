@@ -13,7 +13,6 @@ when the provisioner advances the rotation state machine.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
 import os
@@ -279,10 +278,6 @@ def main() -> NoReturn:
     bounce_local_part = (parseaddr(os.environ.get("SMTP_FROM", ""))[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
     dkim_selector_prefix = os.environ.get("MTA_DKIM_SELECTOR_PREFIX", "s")
     mta_submit_cidr = _require("MTA_SUBMIT_CIDR")
-    try:
-        ipaddress.ip_network(mta_submit_cidr)  # strict: Postfix mynetworks rejects a host-bits or malformed value
-    except ValueError as e:
-        die(f"MTA_SUBMIT_CIDR={mta_submit_cidr!r} is not a network: {e}")
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
 
     if verify_dns_enabled:

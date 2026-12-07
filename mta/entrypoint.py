@@ -131,15 +131,6 @@ def postmap_hash(path: Path) -> None:
 
 
 # DNS verification =====================================================================================================
-def build_local_resolver() -> dns.resolver.Resolver:
-    """Construct a dns.resolver.Resolver pointed at the local validating Unbound."""
-    import dns.resolver as _resolver
-    resolver = _resolver.Resolver(configure=False)
-    resolver.nameservers = ["127.0.0.1"]
-    resolver.lifetime = 10.0
-    return resolver
-
-
 def verify_dns(
     domain: str,
     admin_email: str,
@@ -265,6 +256,7 @@ async def reload_watcher(opendkim_proc: subprocess.Popen, submit_cidr: str, poll
 
 # Main =================================================================================================================
 def main() -> NoReturn:
+    import dns.resolver
     from postern_mta import dnssec
 
     domain = _require("DOMAIN")
@@ -356,8 +348,17 @@ def main() -> NoReturn:
         # Build the validating-Unbound resolver once and reuse it for both the
         # auto-detect probe and verify_dns() (every per-record check inside
         # mta_dns.verify shares this resolver).
-        local_resolver = build_local_resolver()
-        require_dnssec = dnssec.resolve_required(require_dnssec_setting, domain, resolver=local_resolver)
+        local_resolver = dns.resolver.Resolver(configure=False)
+        local_resolver.nameservers = ["127.0.0.1"]
+        local_resolver.lifetime = 10.0
+        try:
+            require_dnssec = dnssec.resolve_required(require_dnssec_setting, domain, resolver=local_resolver)
+        except dnssec.ProbeFailed as e:
+            die(
+                f"DNSSEC auto-detect: local Unbound gave no usable answer for {e.domain} "
+                f"after retrying for at least {e.deadline_s:g} s "
+                f"({e.__cause__}); cannot tell whether to enforce DNSSEC"
+            )
         verify_dns(domain, admin_email, require_dnssec, resolver=local_resolver)
         logger.info("DNS verification passed")
 

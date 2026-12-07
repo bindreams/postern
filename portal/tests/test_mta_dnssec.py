@@ -1,12 +1,17 @@
 """Tests for postern.mta.dnssec -- AD-bit checking via external resolvers."""
 
 import logging
+import pickle
+import socketserver
+import threading
 from unittest.mock import MagicMock, patch
 
 import dns.exception
 import dns.flags
+import dns.message
 import dns.name
 import dns.resolver
+import dns.rrset
 import pytest
 
 from postern.mta import dnssec
@@ -289,7 +294,7 @@ class TestResolveRequiredAutoLocal:
         assert all(s == 0.5 for s in sleep_calls)
         assert resolver.resolve.call_count == 3
 
-    def test_returns_false_when_deadline_elapses_with_only_exceptions(self, monkeypatch, caplog):
+    def test_raises_when_deadline_elapses_with_only_exceptions(self, monkeypatch):
         resolver = MagicMock()
         resolver.resolve.side_effect = dns.exception.DNSException("SERVFAIL forever")
         monkeypatch.setattr(dnssec.time, "sleep", lambda _s: None)
@@ -297,15 +302,11 @@ class TestResolveRequiredAutoLocal:
         ticks = iter([0.0, 9999.0, 9999.0, 9999.0])
         monkeypatch.setattr(dnssec.time, "monotonic", lambda: next(ticks))
 
-        with caplog.at_level(logging.WARNING, logger=dnssec.logger.name):
-            result = dnssec.resolve_required(
-                "auto",
-                "example.com",
-                resolver=resolver,
-                deadline_s=30.0,
-            )
-        assert result is False
-        assert any("SOA lookup" in r.message and "failed" in r.message for r in caplog.records)
+        # No answer is not "unsigned": deciding that would let anyone who delays the lookup switch enforcement off.
+        with pytest.raises(dnssec.ProbeFailed) as raised:
+            dnssec.resolve_required("auto", "example.com", resolver=resolver, deadline_s=30.0)
+        assert raised.value.domain == "example.com"
+        assert isinstance(raised.value.__cause__, dns.exception.DNSException)
 
 
 class TestResolveRequiredAutoExternal:
@@ -334,3 +335,60 @@ class TestResolveRequiredAutoExternal:
              caplog.at_level(logging.WARNING, logger=dnssec.logger.name):
             result = dnssec.resolve_required("auto", "example.com")
         assert result is False
+
+
+# AD read against a resolver that sets AD only for DO ==================================================================
+class _ValidatingStub(socketserver.BaseRequestHandler):
+    """Answers every query with an SOA, setting AD only when the query sets DO."""
+
+    def handle(self):
+        data, sock = self.request
+        query = dns.message.from_wire(data)
+        response = dns.message.make_response(query)
+        response.answer.append(dns.rrset.from_text(query.question[0].name, 300, "IN", "SOA", "ns. host. 1 2 3 4 5"))
+        if query.ednsflags & dns.flags.DO:
+            response.flags |= dns.flags.AD
+        sock.sendto(response.to_wire(), self.client_address)
+
+
+@pytest.fixture
+def validating_stub():
+    server = socketserver.UDPServer(("127.0.0.1", 0), _ValidatingStub)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+    thread.join()
+    server.server_close()
+
+
+def test_auto_sees_ad_from_a_resolver_that_sets_it_only_for_do(validating_stub):
+    # A plain resolver sends no DO; the AD reader must ask for DNSSEC itself.
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = ["127.0.0.1"]
+    resolver.port = validating_stub
+    assert dnssec.resolve_required("auto", "example.com", resolver=resolver) is True
+
+
+class _UnusableCache:
+    """A resolver cache the AD reader must not touch: an answer cached from a query without DO carries no AD."""
+
+    def get(self, key):
+        raise AssertionError("the AD reader consulted the resolver's cache")
+
+    def put(self, key, value):
+        raise AssertionError("the AD reader wrote to the resolver's cache")
+
+
+def test_auto_bypasses_the_resolver_cache(validating_stub):
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = ["127.0.0.1"]
+    resolver.port = validating_stub
+    resolver.cache = _UnusableCache()
+    assert dnssec.resolve_required("auto", "example.com", resolver=resolver) is True
+
+
+def test_probe_failed_survives_pickling():
+    restored = pickle.loads(pickle.dumps(dnssec.ProbeFailed("example.com", 30.0)))
+    assert (restored.domain, restored.deadline_s) == ("example.com", 30.0)
+    assert "example.com" in str(restored)

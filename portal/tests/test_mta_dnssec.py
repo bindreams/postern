@@ -1,6 +1,7 @@
 """Tests for postern.mta.dnssec -- AD-bit checking via external resolvers."""
 
 import logging
+import pickle
 import socketserver
 import threading
 from unittest.mock import MagicMock, patch
@@ -367,3 +368,27 @@ def test_auto_sees_ad_from_a_resolver_that_sets_it_only_for_do(validating_stub):
     resolver.nameservers = ["127.0.0.1"]
     resolver.port = validating_stub
     assert dnssec.resolve_required("auto", "example.com", resolver=resolver) is True
+
+
+class _UnusableCache:
+    """A resolver cache the AD reader must not touch: an answer cached from a query without DO carries no AD."""
+
+    def get(self, key):
+        raise AssertionError("the AD reader consulted the resolver's cache")
+
+    def put(self, key, value):
+        raise AssertionError("the AD reader wrote to the resolver's cache")
+
+
+def test_auto_bypasses_the_resolver_cache(validating_stub):
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = ["127.0.0.1"]
+    resolver.port = validating_stub
+    resolver.cache = _UnusableCache()
+    assert dnssec.resolve_required("auto", "example.com", resolver=resolver) is True
+
+
+def test_probe_failed_survives_pickling():
+    restored = pickle.loads(pickle.dumps(dnssec.ProbeFailed("example.com", 30.0)))
+    assert (restored.domain, restored.deadline_s) == ("example.com", 30.0)
+    assert "example.com" in str(restored)

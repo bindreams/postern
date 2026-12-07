@@ -356,7 +356,7 @@ def main() -> NoReturn:
             require_dnssec = dnssec.resolve_required(require_dnssec_setting, domain, resolver=local_resolver)
         except dnssec.ProbeFailed as e:
             die(
-                f"DNSSEC auto-detect: local Unbound gave no answer for {e.domain} by the {e.deadline_s:g} s deadline "
+                f"DNSSEC auto-detect: local Unbound gave no answer for {e.domain} after {e.deadline_s:g} s of retries "
                 f"({e.__cause__}); cannot tell whether to enforce DNSSEC"
             )
         verify_dns(domain, admin_email, require_dnssec, resolver=local_resolver)

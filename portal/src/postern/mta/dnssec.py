@@ -66,9 +66,12 @@ class ProbeFailed(Exception):
     """The auto-detect probe got no answer from the local resolver before its deadline."""
 
     def __init__(self, domain: str, deadline_s: float):
-        super().__init__(f"no answer for {domain} by the {deadline_s:g} s probe deadline")
+        super().__init__(domain, deadline_s)
         self.domain = domain
         self.deadline_s = deadline_s
+
+    def __str__(self) -> str:
+        return f"no answer for {self.domain} after {self.deadline_s:g} s of retries"
 
 
 def parse_setting(raw: object) -> bool | Literal["auto"]:

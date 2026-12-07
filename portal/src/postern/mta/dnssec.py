@@ -63,7 +63,7 @@ def check(domain: str, *, resolvers: tuple[str, ...] = PUBLIC_VALIDATING_RESOLVE
 
 
 class ProbeFailed(Exception):
-    """The auto-detect probe got no answer from the local resolver before its deadline."""
+    """The auto-detect probe got no usable answer from the local resolver before its deadline."""
 
     def __init__(self, domain: str, deadline_s: float):
         super().__init__(domain, deadline_s)
@@ -71,7 +71,7 @@ class ProbeFailed(Exception):
         self.deadline_s = deadline_s
 
     def __str__(self) -> str:
-        return f"no answer for {self.domain} after {self.deadline_s:g} s of retries"
+        return f"no usable answer for {self.domain} after retrying for at least {self.deadline_s:g} s"
 
 
 def parse_setting(raw: object) -> bool | Literal["auto"]:

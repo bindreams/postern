@@ -21,7 +21,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/postern-dns ./...
 
 # Lego (ACME DNS-01 client). Pin a specific tag; Renovate's customManager regex
 # in .github/renovate.json tracks upgrades. From v5 the main package is the module root.
-RUN CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" github.com/go-acme/lego/v5@v5.6.0
+RUN CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" github.com/go-acme/lego/v5@v5.9.0
 
 FROM dhi.io/alpine-base:3.23-dev AS build
 ARG PYTHON_MINOR

@@ -12,7 +12,7 @@ require (
 	github.com/libdns/libdns v1.1.1
 	github.com/libdns/linode v0.5.0
 	github.com/libdns/namecheap v1.0.0
-	github.com/libdns/ovh v1.1.0
+	github.com/libdns/ovh v1.1.1
 	github.com/libdns/route53 v1.6.3
 )
 
@@ -43,7 +43,7 @@ require (
 	github.com/hetznercloud/hcloud-go/v2 v2.27.0 // indirect
 	github.com/linode/linodego v1.56.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/ovh/go-ovh v1.7.0 // indirect
+	github.com/ovh/go-ovh v1.10.0 // indirect
 	github.com/prometheus/client_golang v1.23.2 // indirect
 	github.com/prometheus/client_model v0.6.2 // indirect
 	github.com/prometheus/common v0.66.1 // indirect

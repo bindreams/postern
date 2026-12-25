@@ -409,10 +409,10 @@ def _envelope(mailpit, header_to: str) -> tuple[str, list[str]]:
 FORWARDED = ("forwarded@mail.postern.test", ["admin@elsewhere.test"])
 
 
-# noreply is SMTP_FROM's local part. `<postmaster>` needs no domain (RFC 5321 4.1.1.3).
+# login is SMTP_FROM's local part. `<postmaster>` needs no domain (RFC 5321 4.1.1.3).
 @pytest.mark.parametrize(
     "recipient",
-    ["postmaster@postern.test", "abuse@postern.test", "tls-rpt@postern.test", "noreply@postern.test", "postmaster"],
+    ["postmaster@postern.test", "abuse@postern.test", "tls-rpt@postern.test", "login@postern.test", "postmaster"],
 )
 def test_another_server_can_write_to_a_role_address(mta_e2e_stack, mailpit_mta_client, recipient):
     header_to, message = _probe_message()
@@ -449,7 +449,7 @@ def test_a_bounce_of_the_mtas_own_mail_is_forwarded(mta_e2e_stack, mailpit_mta_c
         "--report",
         "Content-Type: message/rfc822",
         "",
-        "From: noreply@postern.test",
+        "From: login@postern.test",
         "Subject: Your login code",
         "",
         "code",
@@ -457,7 +457,7 @@ def test_a_bounce_of_the_mtas_own_mail_is_forwarded(mta_e2e_stack, mailpit_mta_c
         "",
     ])
 
-    reply = _from_another_server("", "noreply@postern.test", bounce)
+    reply = _from_another_server("", "login@postern.test", bounce)
 
     assert reply.startswith("250 "), reply
     assert _envelope(mailpit_mta_client, header_to) == FORWARDED
@@ -466,9 +466,9 @@ def test_a_bounce_of_the_mtas_own_mail_is_forwarded(mta_e2e_stack, mailpit_mta_c
 def test_a_forged_sender_at_the_domain_is_forwarded_without_it(mta_e2e_stack, mailpit_mta_client):
     """DMARC passes on an aligned SPF or DKIM result; the forwarded forgery must offer a receiver neither."""
     header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
-    message = f"From: noreply@postern.test\r\nTo: {header_to}\r\nSubject: forged\r\n\r\nbody\r\n"
+    message = f"From: login@postern.test\r\nTo: {header_to}\r\nSubject: forged\r\n\r\nbody\r\n"
 
-    reply = _from_another_server("noreply@postern.test", "postmaster@postern.test", message)
+    reply = _from_another_server("login@postern.test", "postmaster@postern.test", message)
 
     assert reply.startswith("250 "), reply
     assert _envelope(mailpit_mta_client, header_to) == FORWARDED
@@ -481,6 +481,7 @@ def test_a_forged_sender_at_the_domain_is_forwarded_without_it(mta_e2e_stack, ma
     [
         "forwarded@mail.postern.test",
         "nobody@postern.test",
+        "noreply@postern.test",
         "SRS0=abcd=ef=elsewhere.test=author@postern.test",
         "someone@elsewhere.test",
         "double-bounce@postern.test",
@@ -518,12 +519,10 @@ def test_submission_takes_an_unlisted_address_at_the_domain(mta_e2e_stack, mailp
     """Another MX may serve the address, so a login code to it is sent, with its envelope as submitted."""
     header_to, message = _probe_message()
 
-    reply = _rcpt_reply(
-        E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "noreply@postern.test", "nobody@postern.test", message
-    )
+    reply = _rcpt_reply(E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "login@postern.test", "nobody@postern.test", message)
 
     assert reply.startswith("250 "), reply
-    assert _envelope(mailpit_mta_client, header_to) == ("noreply@postern.test", ["nobody@postern.test"])
+    assert _envelope(mailpit_mta_client, header_to) == ("login@postern.test", ["nobody@postern.test"])
 
 
 @pytest.fixture
@@ -552,10 +551,10 @@ def test_without_an_admin_address_only_submission_takes_mail(mta_without_admin, 
 
     header_to, message = _probe_message()
     reply = _rcpt_reply(
-        E2E_MTA_SUBMIT_NETWORK, mta_without_admin, 587, "noreply@postern.test", "user@elsewhere.test", message
+        E2E_MTA_SUBMIT_NETWORK, mta_without_admin, 587, "login@postern.test", "user@elsewhere.test", message
     )
     assert reply.startswith("250 "), reply
-    assert _envelope(mailpit_mta_client, header_to) == ("noreply@postern.test", ["user@elsewhere.test"])
+    assert _envelope(mailpit_mta_client, header_to) == ("login@postern.test", ["user@elsewhere.test"])
 
     log = _container_output(mta_without_admin)
     assert "WARNING: no address takes mail from other servers: MTA_ADMIN_EMAIL is not set" in log, log

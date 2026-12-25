@@ -47,6 +47,19 @@ def test_the_role_addresses_are_admitted_and_forwarded_to_the_admin(entrypoint, 
     assert aliases == dict.fromkeys([*roles, "forwarded@mail.example.org"], "admin@example.net")
 
 
+@pytest.mark.parametrize(
+    ("smtp_from", "expected"),
+    [
+        ("login@example.org", "login"),
+        ("Postern VPN <login@example.org>", "login"),
+        ("", "noreply"),
+        ("@example.org", "noreply"),
+    ],
+)
+def test_the_bounce_address_has_the_local_part_of_smtp_from(entrypoint, smtp_from, expected):
+    assert entrypoint.bounce_local_part(smtp_from) == expected
+
+
 @pytest.mark.parametrize("host", ["example.org", "mail.example.org", "Mail.Example.ORG"])
 def test_an_admin_address_at_the_mtas_own_names_is_refused(entrypoint, caplog, host):
     with pytest.raises(SystemExit):

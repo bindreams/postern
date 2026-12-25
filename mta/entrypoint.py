@@ -65,6 +65,11 @@ def _validate_admin_email(email: str, domain: str) -> None:
         )
 
 
+def bounce_local_part(smtp_from: str) -> str:
+    """The local part of ``SMTP_FROM``, where bounces of login codes go; ``noreply`` if it has none."""
+    return (parseaddr(smtp_from)[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
+
+
 def die(msg: str) -> NoReturn:
     logger.error(msg)
     sys.exit(1)
@@ -304,7 +309,6 @@ def main() -> NoReturn:
     except ValueError as e:
         die(str(e))
     admin_email = os.environ.get("MTA_ADMIN_EMAIL", "").strip()
-    bounce_local_part = (parseaddr(os.environ.get("SMTP_FROM", ""))[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
     dkim_selector_prefix = os.environ.get("MTA_DKIM_SELECTOR_PREFIX", "s")
     mta_submit_cidr = _require("MTA_SUBMIT_CIDR")
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
@@ -347,7 +351,7 @@ def main() -> NoReturn:
         Path("/etc/postfix/virtual"),
         Path("/etc/postfix/local_recipients"),
         domain=domain,
-        bounce_local_part=bounce_local_part,
+        bounce_local_part=bounce_local_part(os.environ.get("SMTP_FROM", "")),
         admin_email=admin_email,
     )
     if e2e_transport_override:

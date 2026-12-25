@@ -95,7 +95,9 @@ dig +dnssec DS <your-domain>
 
 The built-in MTA has no mailboxes. It takes mail from other servers for `postmaster`, `abuse`, `tls-rpt` and the local part of `SMTP_FROM` at `<your-domain>`, forwards it to `MTA_ADMIN_EMAIL=`, and refuses every other address. Set it to a real mailbox you read — Proton, Fastmail, Gmail, etc. The mta refuses to start when `MTA_VERIFY_DNS=true` and this is missing.
 
-Forwarded mail leaves with the envelope sender `forwarded@mail.<your-domain>`, so SPF passes for `mail.<your-domain>`. Under the published `aspf=s` that does not align with `<your-domain>`: a message that forges a `From:` at your domain fails DMARC at your mailbox provider.
+Forwarded mail leaves with the envelope sender `forwarded@mail.<your-domain>`, so SPF passes for `mail.<your-domain>`. Under the published `aspf=s` that does not align with `<your-domain>`: a message that forges a `From:` at exactly `<your-domain>` fails DMARC at your mailbox provider.
+
+When `<your-domain>` is a subdomain, such as `postern.example.com`, a forged `From:` at the parent domain (`example.com`), or at a sibling (`news.example.com`), passes DMARC if the DMARC record that applies to that domain has relaxed SPF alignment, which is the default. To stop it, add `aspf=s` to that record. The setting applies to all of that domain's mail, so mail that passes only by an envelope sender at another subdomain (a newsletter service, for example) needs an aligned DKIM signature first.
 
 Forwarding has these limits:
 

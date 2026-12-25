@@ -216,22 +216,81 @@ class TestVerify:
         assert any(f"SPF mail.{DOMAIN}:" in f and '"v=spf1 a -all"' in f for f in failures), failures
 
     @pytest.mark.parametrize(
-        ("record", "accepted"),
+        ("record", "at_domain", "at_mail_host"),
         [
-            ("v=spf1 a -all", True),
-            ("v=spf1 ip4:203.0.113.10 -all", True),
-            ("v=spf1 a ~all", False),
-            ("v=spf1 -all", False),
-            # The mail host has no MX record of its own, so `mx` authorizes nobody there.
-            ("v=spf1 mx -all", False),
+            ("v=spf1 a -all", True, True),
+            ("v=spf1 +a -all", True, True),
+            ("v=spf1 a:web.example.net -all", True, True),
+            ("v=spf1 a/24 -all", True, True),
+            ("v=spf1 ip4:203.0.113.10 -all", True, True),
+            ("v=spf1 +ip6:2001:db8::1 -all", True, True),
+            ("v=spf1 mx:relay.example.net -all", True, True),
+            ("V=SPF1 A -ALL", True, True),
+            ("v=spf1 include:_spf.example.net a -all", True, True),
+            # A bare `mx` names the name's own MX record, and the mail host has none.
+            ("v=spf1 mx -all", True, False),
+            ("v=spf1 +mx -all", True, False),
+            ("v=spf1 mx/24 -all", True, False),
+            ("v=spf1 -all", False, False),
+            ("v=spf1 all -all", False, False),
+            ("v=spf1 ~a -all", False, False),
+            ("v=spf1 -mx -all", False, False),
+            ("v=spf1 ?ip4:203.0.113.10 -all", False, False),
+            ("v=spf1 mxfoo afoo -all", False, False),
+            ("v=spf1 a mx ~all", False, False),
+            ("v=spf1 a mx include:spf-all.example.net ~all", False, False),
+            ("v=spf1 a mx", False, False),
+            # RFC 7208 4.5: the version ends at a space, so receivers discard this.
+            ("v=spf1; a mx -all", False, False),
         ],
     )
-    def test_mail_host_spf_must_authorize_its_address(self, record, accepted):
+    def test_spf_must_authorize_the_server_and_refuse_all_others(self, record, at_domain, at_mail_host):
         ans = _good_answers()
+        ans[(DOMAIN, "TXT")] = [_txt_rec(record)]
         ans[(f"mail.{DOMAIN}", "TXT")] = [_txt_rec(record)]
         with patch.object(mta_dns, "urllib"):
             failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
-        assert (not any(f"SPF mail.{DOMAIN}" in f for f in failures)) == accepted, failures
+        assert (not any(f.startswith(f"SPF {DOMAIN}:") for f in failures)) == at_domain, failures
+        assert (not any(f.startswith(f"SPF mail.{DOMAIN}:") for f in failures)) == at_mail_host, failures
+
+    @pytest.mark.parametrize(
+        ("name", "check", "first", "second"),
+        [
+            (DOMAIN, "SPF", "v=spf1 mx -all", "v=spf1 include:_spf.example.net -all"),
+            (f"mail.{DOMAIN}", "SPF", "v=spf1 a -all", "V=SPF1 -all"),
+            (f"_dmarc.{DOMAIN}", "DMARC", "v=DMARC1; p=reject; adkim=s; aspf=s", "v=DMARC1;p=none"),
+            (f"_mta-sts.{DOMAIN}", "MTA-STS", "v=STSv1; id=20260427", "v=STSv1; id=20250101"),
+            (
+                f"_smtp._tls.{DOMAIN}", "TLS-RPT", f"v=TLSRPTv1; rua=mailto:{ADMIN}",
+                "v=TLSRPTv1;rua=mailto:x@example.net"
+            ),
+        ],
+    )
+    def test_a_second_policy_record_fails_and_both_are_listed(self, name, check, first, second):
+        # Receivers ignore or reject a name that publishes two, even when one of them is right.
+        ans = _good_answers()
+        ans[(name, "TXT")] = [_txt_rec(first), _txt_rec(second)]
+        with patch.object(mta_dns, "urllib"):
+            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
+        [failure] = [f for f in failures if f.startswith(f"{check} {name}:")]
+        assert repr(first) in failure and repr(second) in failure and "keep one" in failure, failure
+
+    @pytest.mark.parametrize(
+        ("name", "check", "other"),
+        [
+            (DOMAIN, "SPF", "v=spf10 -all"),
+            (DOMAIN, "SPF", "site-verification=v=spf1"),
+            (f"_dmarc.{DOMAIN}", "DMARC", "v=DMARC10; p=none"),
+            (f"_mta-sts.{DOMAIN}", "MTA-STS", "v=STSv12; id=1"),
+            (f"_smtp._tls.{DOMAIN}", "TLS-RPT", "v=TLSRPTv12; rua=mailto:x@example.net"),
+        ],
+    )
+    def test_a_txt_record_of_another_kind_is_not_a_second_policy(self, name, check, other):
+        ans = _good_answers()
+        ans[(name, "TXT")] = [_txt_rec(other), *ans[(name, "TXT")]]
+        with patch.object(mta_dns, "urllib"):
+            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
+        assert not any(f.startswith(f"{check} {name}:") and "policy file" not in f for f in failures), failures
 
     def test_dkim_pubkey_mismatch_reports_failure(self):
         ans = _good_answers()

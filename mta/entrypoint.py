@@ -95,7 +95,8 @@ def render_role_tables(
     """Render the virtual alias table and the table of recipients admitted from other servers.
 
     Both list the role addresses. Only the alias table has ``forwarded_sender(domain)``, which nobody is admitted to.
-    Without ``admin_email`` both are empty.
+    Without ``admin_email`` both are empty. That does not refuse a bare ``<postmaster>``, which Postfix accepts before
+    it reads any table; ``port_25_clients`` does.
     """
     local_parts = ["postmaster", "abuse", "tls-rpt", bounce_local_part] if admin_email else []
     roles = [f"{local_part}@{domain}" for local_part in dict.fromkeys(local_parts)]
@@ -112,6 +113,17 @@ def render_role_tables(
         template_dir=template_dir,
         RECIPIENTS="\n".join(f"{address} OK" for address in roles),
     )
+
+
+def port_25_clients(admin_email: str) -> str:
+    """The master.cf options that refuse other servers when there is no ``admin_email`` to forward their mail to.
+
+    They must be refused on connecting: by the default ``smtpd_delay_reject=yes`` the refusal waits for RCPT, where
+    Postfix lets a bare ``<postmaster>`` past every restriction.
+    """
+    if admin_email:
+        return ""
+    return "  -o smtpd_delay_reject=no\n  -o smtpd_client_restrictions=permit_mynetworks,reject"
 
 
 def regenerate_opendkim_tables(state: dict, submit_cidr: str) -> None:
@@ -297,10 +309,12 @@ def main() -> NoReturn:
     mta_submit_cidr = _require("MTA_SUBMIT_CIDR")
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
 
-    if verify_dns_enabled:
-        if not admin_email:
-            die("MTA_ADMIN_EMAIL is required in production (set MTA_VERIFY_DNS=false to bypass)")
+    if admin_email:
         _validate_admin_email(admin_email, domain)
+    elif verify_dns_enabled:
+        die("MTA_ADMIN_EMAIL is required in production (set MTA_VERIFY_DNS=false to bypass)")
+    else:
+        logger.warning("no address takes mail from other servers: MTA_ADMIN_EMAIL is not set")
 
     logger.info("waiting for provisioner to generate initial DKIM key (state.json)...")
     state = wait_for_state()
@@ -315,7 +329,12 @@ def main() -> NoReturn:
         MTA_SUBMIT_CIDR=mta_submit_cidr,
         TRANSPORT_OVERRIDE=transport_override_block,
     )
-    render_template("master.cf.tmpl", Path("/etc/postfix/master.cf"), FORWARDED_SENDER=forwarded_sender(domain))
+    render_template(
+        "master.cf.tmpl",
+        Path("/etc/postfix/master.cf"),
+        FORWARDED_SENDER=forwarded_sender(domain),
+        PORT_25_CLIENTS=port_25_clients(admin_email),
+    )
     render_template("openssl.cnf.tmpl", Path("/etc/postfix/openssl.cnf"))
     render_template(
         "opendkim.conf.tmpl",

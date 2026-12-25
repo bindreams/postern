@@ -14,7 +14,7 @@ import os
 import re
 import subprocess
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from email import message_from_bytes
 from pathlib import Path
 
@@ -26,6 +26,7 @@ from postern_provisioner import lego_env
 from ._helpers import E2E_MTA_IMAGE, E2E_PROVISIONER_IMAGE, run
 from ._mta_helpers import (
     assert_mta_submit_network_is_internal_and_disjoint,
+    compose_mta,
     docker_inspect,
     get_container_id,
     get_provisioner_state,
@@ -34,6 +35,7 @@ from ._mta_helpers import (
     negotiated_group,
     read_dkim_volume_file,
     s_client_starttls,
+    wait_for_healthy,
 )
 
 SELECTOR_RE = re.compile(r"^s[12]$")
@@ -345,11 +347,17 @@ def test_smtp_tls_cafile_set_for_mta_sts_secure_policy(mta_e2e_stack):
 
 
 # Mail from other servers ==============================================================================================
-# Speaks SMTP to argv's host and port. Sends stdin as the message if the recipient gets 250; prints that reply.
+# Speaks SMTP to argv's host and port. Sends stdin as the message if the recipient gets 250; prints that reply, or the
+# greeting if it refuses the client.
 _SMTP_CLIENT = """
 import smtplib, ssl, sys
 host, port, sender, recipient = sys.argv[1:]
-with smtplib.SMTP(host, int(port), local_hostname="mail.elsewhere.test") as smtp:
+try:
+    smtp = smtplib.SMTP(host, int(port), local_hostname="mail.elsewhere.test")
+except smtplib.SMTPConnectError as refused:
+    print(refused.smtp_code, refused.smtp_error.decode())
+    sys.exit()
+with smtp:
     smtp.ehlo()
     if port == "587":
         context = ssl.create_default_context()
@@ -368,8 +376,8 @@ with smtplib.SMTP(host, int(port), local_hostname="mail.elsewhere.test") as smtp
 
 
 def _rcpt_reply(network: str, host: str, port: int, sender: str, recipient: str, message: str = "") -> str:
-    """The mta's ``<code> <text>`` reply to RCPT TO, for a client in its own container on ``network``. A client inside
-    the mta container is in ``mynetworks`` and would skip the recipient checks."""
+    """The mta's ``<code> <text>`` reply to RCPT TO, or its greeting if that refuses the client. The client is in its own
+    container on ``network``: inside the mta container it is in ``mynetworks`` and would skip the recipient checks."""
     return run(
         [
             "docker", "run", "--rm", "--init", "-i", "--network", network, "--entrypoint", "python3", E2E_MTA_IMAGE,
@@ -516,6 +524,59 @@ def test_submission_takes_an_unlisted_address_at_the_domain(mta_e2e_stack, mailp
 
     assert reply.startswith("250 "), reply
     assert _envelope(mailpit_mta_client, header_to) == ("noreply@postern.test", ["nobody@postern.test"])
+
+
+@pytest.fixture
+def mta_without_admin(mta_e2e_stack) -> Iterator[str]:
+    """The name of a second mta, started from the stack's service with an empty ``MTA_ADMIN_EMAIL``."""
+    name = "postern-e2e-mta-without-admin"
+    subprocess.run(["docker", "rm", "-fv", name], check=False, capture_output=True)
+    try:
+        # Its own queue: two Postfix instances cannot share one.
+        run(
+            compose_mta(
+                "run", "-d", "--no-deps", "--name", name, "-e", "MTA_ADMIN_EMAIL=", "-v", "/var/spool/postfix", "mta"
+            )
+        )
+        wait_for_healthy(name)
+        yield name
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], check=False, capture_output=True)
+
+
+def test_without_an_admin_address_only_submission_takes_mail(mta_without_admin, mailpit_mta_client):
+    # Postfix accepts a bare <postmaster> whatever the recipient checks say.
+    for recipient in ("postmaster", "postmaster@postern.test"):
+        reply = _rcpt_reply(E2E_MTA_DEFAULT_NETWORK, mta_without_admin, 25, "sender@elsewhere.test", recipient)
+        assert re.match(r"554 .*Client host rejected", reply), reply
+
+    header_to, message = _probe_message()
+    reply = _rcpt_reply(
+        E2E_MTA_SUBMIT_NETWORK, mta_without_admin, 587, "noreply@postern.test", "user@elsewhere.test", message
+    )
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == ("noreply@postern.test", ["user@elsewhere.test"])
+
+    log = _container_output(mta_without_admin)
+    assert "WARNING: no address takes mail from other servers: MTA_ADMIN_EMAIL is not set" in log, log
+
+
+def test_the_mta_refuses_an_admin_address_it_would_forward_to_itself():
+    """Also with ``MTA_VERIFY_DNS=false``."""
+    env = {
+        "DOMAIN": "postern.test",
+        "MTA_VERIFY_DNS": "false",
+        "MTA_SUBMIT_CIDR": "10.234.43.0/29",
+        "MTA_ADMIN_EMAIL": "ops@postern.test",
+    }
+    settings = [arg for name, value in env.items() for arg in ("-e", f"{name}={value}")]
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--init", "--network", "none", *settings, E2E_MTA_IMAGE],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "forwarding loop" in result.stderr, result.stderr
 
 
 # TLS key exchange =====================================================================================================

@@ -46,7 +46,7 @@ def test_the_role_addresses_are_admitted_and_forwarded_to_the_admin(entrypoint, 
 
     roles = ["postmaster@example.org", "abuse@example.org", "tls-rpt@example.org", "login@example.org"]
     assert admitted == dict.fromkeys(roles, "OK")
-    # forwarded@mail.<domain> takes the bounce of a forward. The mta sends from it but admits nobody to it.
+    # forwarded@mail.<domain> is aliased for the mta's own bounce of a forward.
     assert aliases == dict.fromkeys([*roles, "forwarded@mail.example.org"], "admin@example.net")
 
 

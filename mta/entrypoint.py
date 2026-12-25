@@ -2,9 +2,9 @@
 """mta entrypoint -- starts Unbound, mta-sts-daemon, opendkim, then Postfix.
 
 Reads env, renders config templates, waits for the provisioner to have generated
-the initial DKIM keypair (via state.json on the shared volume), verifies DNS
-records (refusing to start if MTA_VERIFY_DNS=true and any are missing), then
-execs `postfix start-fg`.
+the initial DKIM keypair (via state.json on the shared volume), verifies the DNS
+records it needs to start (if MTA_VERIFY_DNS=true), then execs `postfix start-fg`.
+The SPF record at mail.<domain> is not one of them, on purpose.
 
 Watches /var/lib/opendkim/.reload-opendkim in the background and HUPs opendkim
 when the provisioner advances the rotation state machine.
@@ -84,7 +84,7 @@ def render_template(name: str, dest: Path, *, template_dir: Path = TEMPLATE_DIR,
 
 
 def forwarded_sender(domain: str) -> str:
-    """The envelope sender of mail taken from other servers, and so the address a bounce of it comes to."""
+    """The envelope sender of forwarded mail. The mta's own bounces of it come here; other servers are refused."""
     return f"forwarded@mail.{domain}"
 
 

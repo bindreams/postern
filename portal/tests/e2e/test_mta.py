@@ -436,7 +436,7 @@ def test_a_message_from_the_null_sender_is_forwarded(mta_e2e_stack, mailpit_mta_
 
 
 def test_a_bounce_of_the_mtas_own_mail_is_forwarded(mta_e2e_stack, mailpit_mta_client):
-    """A delivery report quotes the login-code message, ``From:`` at the domain and all."""
+    """A delivery report that quotes a ``From:`` at the domain is still forwarded."""
     header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
     bounce = "\r\n".join([
         "From: MAILER-DAEMON@mail.elsewhere.test",

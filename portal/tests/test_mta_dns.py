@@ -96,6 +96,10 @@ class TestExpectedRecords:
         records = mta_dns.expected_records(DOMAIN, {}, admin_email="")
         assert f"postmaster@{DOMAIN}" in records["DMARC"][0]
 
+    def test_mail_host_publishes_the_spf_record_of_forwarded_mail(self):
+        records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
+        assert f'mail.{DOMAIN}.\tIN TXT\t"v=spf1 a -all"' in records["SPF"]
+
     def test_dkim_emits_one_line_per_selector(self):
         records = mta_dns.expected_records(
             DOMAIN,
@@ -142,6 +146,7 @@ def _good_answers(*, ip="203.0.113.10", pubkey=PUBKEY):
         (f"mta-sts.{DOMAIN}", "A"): [_a_rec(ip)],
         (rev, "PTR"): [_ptr_rec(f"mail.{DOMAIN}.")],
         (DOMAIN, "TXT"): [_txt_rec("v=spf1 mx -all")],
+        (f"mail.{DOMAIN}", "TXT"): [_txt_rec("v=spf1 a -all")],
         (f"_dmarc.{DOMAIN}", "TXT"): [_txt_rec(f"v=DMARC1; p=reject; adkim=s; aspf=s; rua=mailto:{ADMIN}")],
         (f"_mta-sts.{DOMAIN}", "TXT"): [_txt_rec(f"v=STSv1; id={sts_id}")],
         (f"_smtp._tls.{DOMAIN}", "TXT"): [_txt_rec(f"v=TLSRPTv1; rua=mailto:{ADMIN}")],
@@ -202,6 +207,31 @@ class TestVerify:
         resolver = _fake_resolver(ans)
         failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=resolver)
         assert any("SPF" in f for f in failures)
+
+    def test_mail_host_without_spf_reports_failure_with_the_value_to_publish(self):
+        ans = _good_answers()
+        del ans[(f"mail.{DOMAIN}", "TXT")]
+        with patch.object(mta_dns, "urllib"):
+            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
+        assert any(f"SPF mail.{DOMAIN}:" in f and '"v=spf1 a -all"' in f for f in failures), failures
+
+    @pytest.mark.parametrize(
+        ("record", "accepted"),
+        [
+            ("v=spf1 a -all", True),
+            ("v=spf1 ip4:203.0.113.10 -all", True),
+            ("v=spf1 a ~all", False),
+            ("v=spf1 -all", False),
+            # The mail host has no MX record of its own, so `mx` authorizes nobody there.
+            ("v=spf1 mx -all", False),
+        ],
+    )
+    def test_mail_host_spf_must_authorize_its_address(self, record, accepted):
+        ans = _good_answers()
+        ans[(f"mail.{DOMAIN}", "TXT")] = [_txt_rec(record)]
+        with patch.object(mta_dns, "urllib"):
+            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
+        assert (not any(f"SPF mail.{DOMAIN}" in f for f in failures)) == accepted, failures
 
     def test_dkim_pubkey_mismatch_reports_failure(self):
         ans = _good_answers()

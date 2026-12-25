@@ -15,6 +15,7 @@ import re
 import subprocess
 import uuid
 from collections.abc import Callable
+from email import message_from_bytes
 from pathlib import Path
 
 import pytest
@@ -77,7 +78,7 @@ def test_otp_email_is_dkim_signed(
     """
     import email as _email_mod  # stdlib
 
-    email = "dkim-signed@elsewhere.test"
+    email = "dkim-signed@postern.test"
     fresh_mta_user("DKIM Signed Test", email)
     _request_otp(portal_mta_client, email)
 
@@ -109,7 +110,7 @@ def test_dkim_signature_verifies(
     # level would break the unit job (which uses --all-extras and skips e2e).
     import dkim  # ty: ignore[unresolved-import]
 
-    email = "dkim-verify@elsewhere.test"
+    email = "dkim-verify@postern.test"
     fresh_mta_user("DKIM Verify Test", email)
     _request_otp(portal_mta_client, email)
 
@@ -389,51 +390,108 @@ def _probe_message() -> tuple[str, str]:
     return header_to, f"From: probe@elsewhere.test\r\nTo: {header_to}\r\nSubject: probe\r\n\r\nbody\r\n"
 
 
-def _envelope_recipients(msg: dict) -> list[str]:
+def _envelope(mailpit, header_to: str) -> tuple[str, list[str]]:
+    """The envelope sender and recipients of the message with this ``To:`` header, as mailpit received it."""
+    msg = mailpit.latest_to(header_to, timeout=30)
     # mailpit lists the envelope recipients that no header names as Bcc.
-    return [address["Address"] for address in msg["Bcc"]]
+    return msg["ReturnPath"], [address["Address"] for address in msg["Bcc"]]
 
 
-# noreply is SMTP_FROM's local part.
-@pytest.mark.parametrize("local_part", ["postmaster", "abuse", "tls-rpt", "noreply"])
-def test_another_server_can_write_to_a_role_address(mta_e2e_stack, mailpit_mta_client, local_part):
+# What leaves the mta for mail it took from another server: nothing at postern.test, so no SPF result aligns with it.
+FORWARDED = ("forwarded@mail.postern.test", ["admin@elsewhere.test"])
+
+
+# noreply is SMTP_FROM's local part. `<postmaster>` needs no domain (RFC 5321 4.1.1.3).
+@pytest.mark.parametrize(
+    "recipient",
+    ["postmaster@postern.test", "abuse@postern.test", "tls-rpt@postern.test", "noreply@postern.test", "postmaster"],
+)
+def test_another_server_can_write_to_a_role_address(mta_e2e_stack, mailpit_mta_client, recipient):
     header_to, message = _probe_message()
 
-    reply = _from_another_server("sender@elsewhere.test", f"{local_part}@postern.test", message)
+    reply = _from_another_server("sender@elsewhere.test", recipient, message)
 
     assert reply.startswith("250 "), reply
-    assert _envelope_recipients(mailpit_mta_client.latest_to(header_to, timeout=30)) == ["admin@elsewhere.test"]
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
 
 
-def test_another_server_can_return_a_forwarded_message(mta_e2e_stack, mailpit_mta_client):
-    """A bounce of a forwarded message comes back from ``<>`` to the SRS address the mta forwarded it from."""
-    author = f"author-{uuid.uuid4().hex[:8]}@elsewhere.test"
+def test_a_message_from_the_null_sender_is_forwarded(mta_e2e_stack, mailpit_mta_client):
     header_to, message = _probe_message()
-    reply = _from_another_server(author, "postmaster@postern.test", message)
-    assert reply.startswith("250 "), reply
-    srs_address = mailpit_mta_client.latest_to(header_to, timeout=30)["ReturnPath"]
-    assert re.fullmatch(r"SRS0=[^@]+@postern\.test", srs_address), srs_address
 
-    bounce_header_to, bounce = _probe_message()
-    reply = _from_another_server("", srs_address, bounce)
+    reply = _from_another_server("", "postmaster@postern.test", message)
 
     assert reply.startswith("250 "), reply
-    assert _envelope_recipients(mailpit_mta_client.latest_to(bounce_header_to, timeout=30)) == [author]
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
 
 
-def test_an_unknown_address_at_the_domain_is_refused_during_the_session(mta_e2e_stack):
-    reply = _from_another_server("sender@elsewhere.test", "nobody@postern.test")
-    assert reply.startswith("550 "), reply
+def test_a_bounce_of_the_mtas_own_mail_is_forwarded(mta_e2e_stack, mailpit_mta_client):
+    """A delivery report quotes the login-code message, ``From:`` at the domain and all."""
+    header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
+    bounce = "\r\n".join([
+        "From: MAILER-DAEMON@mail.elsewhere.test",
+        f"To: {header_to}",
+        "Subject: Undelivered Mail Returned to Sender",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/report; report-type=delivery-status; boundary="report"',
+        "",
+        "--report",
+        "Content-Type: text/plain",
+        "",
+        "The message could not be delivered.",
+        "--report",
+        "Content-Type: message/rfc822",
+        "",
+        "From: noreply@postern.test",
+        "Subject: Your login code",
+        "",
+        "code",
+        "--report--",
+        "",
+    ])
+
+    reply = _from_another_server("", "noreply@postern.test", bounce)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
 
 
-def test_an_unknown_address_at_the_domain_is_refused_on_submission(mta_e2e_stack):
-    reply = _rcpt_reply(E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "noreply@postern.test", "nobody@postern.test")
-    assert reply.startswith("550 "), reply
+def test_a_forged_sender_at_the_domain_is_forwarded_without_it(mta_e2e_stack, mailpit_mta_client):
+    """DMARC passes on an aligned SPF or DKIM result; the forwarded forgery must offer a receiver neither."""
+    header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
+    message = f"From: noreply@postern.test\r\nTo: {header_to}\r\nSubject: forged\r\n\r\nbody\r\n"
+
+    reply = _from_another_server("noreply@postern.test", "postmaster@postern.test", message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+    raw = mailpit_mta_client.get_raw_source(mailpit_mta_client.latest_to(header_to, timeout=30)["ID"])
+    assert message_from_bytes(raw)["DKIM-Signature"] is None, raw
 
 
-def test_another_server_cannot_relay(mta_e2e_stack):
-    reply = _from_another_server("sender@elsewhere.test", "someone@elsewhere.test")
+@pytest.mark.parametrize(
+    "recipient",
+    [
+        "forwarded@mail.postern.test",
+        "nobody@postern.test",
+        "SRS0=abcd=ef=elsewhere.test=author@postern.test",
+        "someone@elsewhere.test",
+    ],
+)
+def test_another_server_is_refused_every_other_address(mta_e2e_stack, recipient):
+    reply = _from_another_server("sender@elsewhere.test", recipient)
     assert reply.startswith("554 "), reply
+
+
+def test_submission_takes_an_unlisted_address_at_the_domain(mta_e2e_stack, mailpit_mta_client):
+    """Another MX may serve the address, so a login code to it is sent, with its envelope as submitted."""
+    header_to, message = _probe_message()
+
+    reply = _rcpt_reply(
+        E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "noreply@postern.test", "nobody@postern.test", message
+    )
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == ("noreply@postern.test", ["nobody@postern.test"])
 
 
 # TLS key exchange =====================================================================================================

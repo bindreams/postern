@@ -18,8 +18,8 @@ compatibility_level = 3.6
 smtpd_helo_required = yes
 smtpd_helo_restrictions = permit_mynetworks, reject_invalid_helo_hostname, reject_non_fqdn_helo_hostname
 smtpd_sender_restrictions = reject_non_fqdn_sender, reject_unknown_sender_domain
-smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
-smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination, reject_non_fqdn_recipient
+smtpd_relay_restrictions = permit_mynetworks, check_recipient_access lmdb:/etc/postfix/local_recipients, reject_unauth_destination
+smtpd_recipient_restrictions = permit_mynetworks, check_recipient_access lmdb:/etc/postfix/local_recipients, reject_unauth_destination, reject_non_fqdn_recipient
 disable_vrfy_command = yes
 
 # Inbound TLS (port 25) ------------------------------------------------------------------------------------------------
@@ -54,24 +54,13 @@ smtp_host_lookup = dns
 smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
 
 # Local-delivery scope -------------------------------------------------------------------------------------------------
-# At DOMAIN, any client may write to the addresses in /etc/postfix/virtual, which forwards them to MTA_ADMIN_EMAIL, and
-# to the SRS addresses of forwarded mail. Every other address there gets 550. The map alone does not make DOMAIN ours:
-# without virtual_alias_domains, reject_unauth_destination refuses every address there to a client outside mynetworks.
+# Other servers may write to the role addresses only: check_recipient_access above admits what local_recipients lists,
+# and virtual forwards it to MTA_ADMIN_EMAIL. virtual_alias_domains = DOMAIN would instead take every address that
+# virtual can rewrite, and refuse submission to the other addresses at DOMAIN, which another MX may serve.
 # Nothing is delivered locally; local_recipient_maps covers the address literal, such as root@[<own address>].
-virtual_alias_domains = ${DOMAIN}
 local_recipient_maps = lmdb:/etc/postfix/local_recipients
 virtual_alias_maps = lmdb:/etc/postfix/virtual
 mailbox_command =
-
-# SRS envelope-sender rewriting ----------------------------------------------------------------------------------------
-# PostSRSd 2.x exposes a single socketmap on port 10003 with two lookup tables:
-# `forward` (rewrites outbound envelope sender) and `reverse` (rewrites bounce
-# envelope recipient back to the original). The 1.x dual-port (forward-port
-# 10001 / reverse-port 10002) interface is no longer supported.
-sender_canonical_maps = socketmap:inet:127.0.0.1:10003:forward
-sender_canonical_classes = envelope_sender
-recipient_canonical_maps = socketmap:inet:127.0.0.1:10003:reverse
-recipient_canonical_classes = envelope_recipient
 
 # OpenDKIM milter -- tempfail (queue) instead of accept (send unsigned). An unsigned
 # outbound from this MTA defeats DMARC p=reject; queueing until opendkim is up is safer.

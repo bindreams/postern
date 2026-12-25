@@ -190,6 +190,17 @@ class TestBuildPosternExpectations:
         assert spf.expected_content == "v=spf1 mx -all"
         assert not spf.expected_content.startswith('"')
 
+    def test_mail_host_spf_is_expected(self):
+        exps = doctor.build_postern_expectations(
+            "hole.example",
+            public_ipv4="1.1.1.1",
+            public_ipv6=None,
+            admin_email="ops@example.com",
+            tlsa_cert_hex=None,
+        )
+        spf = next(e for e in exps if e.type == "TXT" and e.name == "mail.hole.example")
+        assert (spf.label, spf.expected_content) == ("SPF  mail.hole.example", "v=spf1 a -all")
+
     def test_tlsa_when_cert_hex_provided(self):
         exps = doctor.build_postern_expectations(
             "hole.example",

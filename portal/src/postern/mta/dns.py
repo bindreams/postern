@@ -106,6 +106,7 @@ def expected_records_structured(
     out: list[MtaRecord] = [
         MtaRecord(name=domain, type="MX", args=("10", f"mail.{domain}")),
         MtaRecord(name=domain, type="TXT", args=("v=spf1 mx -all", )),
+        MtaRecord(name=f"mail.{domain}", type="TXT", args=("v=spf1 a -all", )),
         MtaRecord(
             name=f"_dmarc.{domain}",
             type="TXT",
@@ -176,7 +177,10 @@ def expected_records(
     else:
         records["PTR"] = [f"<reverse-of-server-ip>\tIN PTR\tmail.{domain}."]
 
-    records["SPF"] = [f'{domain}.\tIN TXT\t"v=spf1 mx -all"']
+    records["SPF"] = [
+        f'{domain}.\tIN TXT\t"v=spf1 mx -all"',
+        f'mail.{domain}.\tIN TXT\t"v=spf1 a -all"',
+    ]
 
     admin_for_dmarc = admin_email or f"postmaster@{domain}"
     records["DMARC"] = [
@@ -224,7 +228,9 @@ def verify(
     if resolved_ip is not None:
         failures.extend(_check_ptr(r, resolved_ip, expected=f"mail.{domain}."))
     _check_a_and_get_ip(r, f"mta-sts.{domain}", failures, expected_ip=nginx_ip)
-    failures.extend(_check_spf(r, domain))
+    failures.extend(_check_spf(r, domain, "mx"))
+    # Forwarded mail and the mta's HELO name are checked against mail.<domain>, which has no MX of its own.
+    failures.extend(_check_spf(r, f"mail.{domain}", "a"))
     failures.extend(_check_dmarc(r, domain))
     failures.extend(_check_mta_sts(r, domain))
     failures.extend(_check_tls_rpt(r, domain))
@@ -291,17 +297,19 @@ def _check_ptr(resolver: dns.resolver.Resolver, ip: str, *, expected: str) -> li
     return []
 
 
-def _check_spf(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
-    txts = _resolve_txt(resolver, domain)
+def _check_spf(resolver: dns.resolver.Resolver, name: str, mechanism: str) -> list[str]:
+    """``name`` must hard-fail all senders but those of ``mechanism`` or an ip4/ip6 term."""
+    expected = f"v=spf1 {mechanism} -all"
+    txts = _resolve_txt(resolver, name)
     if txts is None:
-        return [f"SPF {domain}: no TXT record"]
+        return [f'SPF {name}: no TXT record (expected "{expected}")']
     spf = next((t for t in txts if t.lower().startswith("v=spf1")), None)
     if spf is None:
-        return [f'SPF {domain}: no "v=spf1 ..." TXT (expected "v=spf1 mx -all")']
+        return [f'SPF {name}: no "v=spf1 ..." TXT (expected "{expected}")']
     if "-all" not in spf.lower():
-        return [f'SPF {domain}: {spf!r} lacks "-all" (got softfail or other)']
-    if " mx" not in spf.lower() and " ip4:" not in spf.lower() and " ip6:" not in spf.lower():
-        return [f'SPF {domain}: {spf!r} has no mx/ip4/ip6 mechanism']
+        return [f'SPF {name}: {spf!r} lacks "-all" (got softfail or other)']
+    if f" {mechanism}" not in spf.lower() and " ip4:" not in spf.lower() and " ip6:" not in spf.lower():
+        return [f'SPF {name}: {spf!r} has no {mechanism}/ip4/ip6 mechanism']
     return []
 
 

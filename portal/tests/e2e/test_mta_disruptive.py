@@ -217,7 +217,7 @@ def test_milter_tempfails_when_opendkim_down(
     resilience" by switching the default to ``accept`` (which would defeat
     DMARC p=reject by letting unsigned mail escape).
     """
-    email = "tempfail@elsewhere.test"
+    email = "tempfail@postern.test"
     fresh_mta_user("Tempfail Test", email)
 
     # The portal's POST /login swallows email-send errors and still returns 303

@@ -9,6 +9,7 @@ Records published (gated on inputs):
 
   <domain>           MX    10 mail.<domain>
   <domain>           TXT   "v=spf1 mx -all"
+  mail.<domain>      TXT   "v=spf1 a -all"
   _dmarc.<domain>    TXT   "v=DMARC1; p=reject; ...; rua=mailto:<encoded>; ruf=..."
   _mta-sts.<domain>  TXT   "v=STSv1; id=<sha256(policy)[:16]>"
   _smtp._tls.<domain> TXT  "v=TLSRPTv1; rua=mailto:<encoded>"
@@ -103,6 +104,7 @@ class MtaRecordsState:
     schema_version: int = SCHEMA_VERSION
     last_published_mx: str = ""  # "10 mail.<domain>"
     last_published_spf: str = ""  # TXT content, unquoted (libdns wraps on write)
+    last_published_mail_spf: str = ""  # TXT content at mail.<domain>, unquoted
     last_published_dmarc: str = ""  # TXT content, unquoted
     last_published_mta_sts: str = ""  # TXT content, unquoted (includes id=)
     last_published_tls_rpt: str = ""  # TXT content, unquoted
@@ -183,7 +185,7 @@ def _args_from_signature(type: str, sig: str) -> tuple[str, ...]:
     return tuple(sig.split(" "))
 
 
-def _last_published_for(state: MtaRecordsState, name: str, type: str) -> str:
+def _last_published_for(state: MtaRecordsState, domain: str, name: str, type: str) -> str:
     """Map a record (name, type) to the corresponding state field."""
     if type == "MX":
         return state.last_published_mx
@@ -196,12 +198,14 @@ def _last_published_for(state: MtaRecordsState, name: str, type: str) -> str:
             return state.last_published_mta_sts
         if name.startswith("_smtp._tls."):
             return state.last_published_tls_rpt
+        if name == f"mail.{domain}":
+            return state.last_published_mail_spf
         # apex TXT == SPF
         return state.last_published_spf
     return ""
 
 
-def _set_last_published(state: MtaRecordsState, name: str, type: str, value: str) -> None:
+def _set_last_published(state: MtaRecordsState, domain: str, name: str, type: str, value: str) -> None:
     if type == "MX":
         state.last_published_mx = value
     elif type == "TLSA":
@@ -213,6 +217,8 @@ def _set_last_published(state: MtaRecordsState, name: str, type: str, value: str
             state.last_published_mta_sts = value
         elif name.startswith("_smtp._tls."):
             state.last_published_tls_rpt = value
+        elif name == f"mail.{domain}":
+            state.last_published_mail_spf = value
         else:
             state.last_published_spf = value
 
@@ -243,6 +249,7 @@ def reconcile_mta_records(
         schema_version=SCHEMA_VERSION,
         last_published_mx=state.last_published_mx,
         last_published_spf=state.last_published_spf,
+        last_published_mail_spf=state.last_published_mail_spf,
         last_published_dmarc=state.last_published_dmarc,
         last_published_mta_sts=state.last_published_mta_sts,
         last_published_tls_rpt=state.last_published_tls_rpt,
@@ -259,7 +266,7 @@ def reconcile_mta_records(
     try:
         for rec in desired:
             want_sig = _record_signature(rec)
-            have_sig = _last_published_for(state, rec.name, rec.type)
+            have_sig = _last_published_for(state, settings.domain, rec.name, rec.type)
             if have_sig == want_sig:
                 continue  # already in sync
             # Drift: delete the previously-published version before publishing the new one.
@@ -279,7 +286,7 @@ def reconcile_mta_records(
                     )
             runner.set_record(rec)
             logger.info("mta-dns: published %s %s -> %s", rec.type, rec.name, want_sig)
-            _set_last_published(new_state, rec.name, rec.type, want_sig)
+            _set_last_published(new_state, settings.domain, rec.name, rec.type, want_sig)
 
         # If TLSA was previously published but the cert is now gone (e.g. operator
         # rolled back, or we lost the volume), the desired-records list won't

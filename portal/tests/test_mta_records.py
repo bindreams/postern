@@ -123,14 +123,15 @@ def test_reconcile_publishes_everything_on_first_tick():
     new = mta_driver.reconcile_mta_records(
         state, settings=_settings(), cert_pem_path=Path("/nonexistent"), runner=runner
     )
-    # 5 records when no cert is on disk (no TLSA).
-    assert len(runner.set_calls) == 5
+    # 6 records when no cert is on disk (no TLSA).
+    assert len(runner.set_calls) == 6
     assert len(runner.delete_calls) == 0
     assert new.last_reconciled_iso is not None
     assert new.consecutive_failures == 0
     # State now reflects what was published.
     assert new.last_published_mx.startswith("10 mail.example.com")
     assert "v=spf1" in new.last_published_spf
+    assert ("TXT", "mail.example.com", ("v=spf1 a -all", )) in runner.set_calls
     assert "v=DMARC1" in new.last_published_dmarc
     assert "v=STSv1" in new.last_published_mta_sts
     assert "v=TLSRPTv1" in new.last_published_tls_rpt
@@ -144,12 +145,62 @@ def test_reconcile_skips_when_state_matches(tmp_path):
     expected = mta_dns.expected_records_structured("example.com", admin_email="ops@example.com")
     state = mta_driver.MtaRecordsState(last_reconciled_iso="2026-05-11T00:00:00+00:00", )
     for rec in expected:
-        mta_driver._set_last_published(state, rec.name, rec.type, " ".join(rec.args))
+        mta_driver._set_last_published(state, "example.com", rec.name, rec.type, " ".join(rec.args))
     new = mta_driver.reconcile_mta_records(
         state, settings=_settings(), cert_pem_path=Path("/nonexistent"), runner=runner
     )
     assert runner.set_calls == []
     assert runner.delete_calls == []
+
+
+def test_reconcile_after_an_upgrade_publishes_only_the_mail_host_spf(tmp_path):
+    """The state file on an upgraded installation has no field for the new record."""
+    (tmp_path / "mta_records_state.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "last_published_mx": "10 mail.example.com",
+            "last_published_spf": "v=spf1 mx -all",
+            "last_published_dmarc": "v=DMARC1; p=reject; adkim=s; aspf=s; rua=mailto:ops@example.com; ruf=mailto:ops@example.com",
+            "last_published_mta_sts": f"v=STSv1; id={mta_dns.mta_sts_id('example.com')}",
+            "last_published_tls_rpt": "v=TLSRPTv1; rua=mailto:ops@example.com",
+            "last_published_tlsa": "",
+            "last_reconciled_iso": "2026-05-11T00:00:00+00:00",
+            "consecutive_failures": 0,
+        }),
+        encoding="utf-8",
+    )
+    runner = FakeRunner()
+
+    new = mta_driver.reconcile_mta_records(
+        mta_driver.read_state(keydir=tmp_path),
+        settings=_settings(),
+        cert_pem_path=Path("/nonexistent"),
+        runner=runner,
+    )
+
+    assert runner.set_calls == [("TXT", "mail.example.com", ("v=spf1 a -all", ))]
+    assert runner.delete_calls == []
+    assert new.last_published_mail_spf == "v=spf1 a -all"
+    assert new.last_published_spf == "v=spf1 mx -all"
+
+
+@pytest.mark.parametrize("domain", ["example.com", "mail.example.com"])
+def test_reconcile_second_tick_is_quiet(tmp_path, domain):
+    """Each record is remembered apart, also when the domain itself begins with `mail.`."""
+    settings = mta_driver.MtaRecordsSettings(domain=domain, dns_provider="cloudflare", admin_email="ops@example.net")
+    first, second = FakeRunner(), FakeRunner()
+    missing = Path("/nonexistent")
+    state = mta_driver.reconcile_mta_records(
+        mta_driver.MtaRecordsState(), settings=settings, cert_pem_path=missing, runner=first
+    )
+    mta_driver.write_state(state, keydir=tmp_path)
+
+    mta_driver.reconcile_mta_records(
+        mta_driver.read_state(keydir=tmp_path), settings=settings, cert_pem_path=missing, runner=second
+    )
+
+    assert second.set_calls == []
+    assert second.delete_calls == []
 
 
 def test_reconcile_dmarc_drift_deletes_old_publishes_new():

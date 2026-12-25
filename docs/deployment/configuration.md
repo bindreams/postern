@@ -41,7 +41,7 @@ Where OTP emails are submitted. With the built-in MTA (`with-mta` profile) keep 
 | `SMTP_PORT`     | `465`                 | TLS mode is port-derived: `465` means implicit TLS, `587` means STARTTLS, any other port means plaintext.                                                                                                         |
 | `SMTP_USER`     | `""`                  | SMTP auth username.                                                                                                                                                                                               |
 | `SMTP_PASSWORD` | `""`                  | SMTP auth password.                                                                                                                                                                                               |
-| `SMTP_FROM`     | `noreply@example.com` | `From:` header for OTP emails.                                                                                                                                                                                    |
+| `SMTP_FROM`     | `noreply@example.com` | `From:` header for OTP emails. With the built-in MTA it is an address at `<your-domain>`.                                                                                                                         |
 
 ## Login and sessions
 

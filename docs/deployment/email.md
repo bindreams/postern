@@ -99,9 +99,12 @@ Forwarded mail leaves with the envelope sender `forwarded@mail.<your-domain>`, s
 
 Forwarding has these limits:
 
-- After forwarding, only the sender's own DKIM signature can pass DMARC. Your provider can refuse or spam-file a message without one when the sender's domain publishes a DMARC policy.
+- After forwarding, mail from a domain unrelated to yours passes DMARC only through its sender's own DKIM signature. Your provider can refuse or spam-file a message without one when the sender's domain publishes a DMARC policy.
+- A forged `From:` at `mail.<your-domain>` passes DMARC, because SPF passes for exactly that name. Postern sends nothing from there, so such a message is always forged.
 - The sender is not told when your provider refuses a forwarded message, because the mta had already accepted it. The refusal is in `docker compose logs mta`.
 - Nothing is filtered: spam to these addresses reaches your provider from your server's address.
+- A provider that tests a sender by calling back refuses forwarded mail, because the mta takes no mail from other servers for `forwarded@mail.<your-domain>`. With such a provider, set `MTA_ADMIN_EMAIL` to a mailbox at another one.
+- A bounce your provider sends after accepting a forwarded message is refused. The mta logs it as `NOQUEUE: reject: … <forwarded@mail.<your-domain>>: Relay access denied; from=<>`. If you see this, set `MTA_ADMIN_EMAIL` to a mailbox at another provider.
 
 ## DNS records
 
@@ -228,6 +231,8 @@ After a few days of running you should see DMARC aggregate reports landing in yo
 **Provisioner warns about "possible leftover records" after upgrading Postern.** The pre-upgrade DNS state did not record which of `<your-domain>` / `*.<your-domain>` / `mail.<your-domain>` / `mta-sts.<your-domain>` an earlier configuration published, so the upgrade leaves the FQDNs named in the warning untouched. Check your zone: if A/AAAA records exist there and you did not create them yourself, delete them at your DNS provider. Records for currently-enabled subsystems are unaffected.
 
 **mta refuses to start with `SPF mail.<your-domain>: no TXT record`.** Publish `mail.<your-domain>. IN TXT "v=spf1 a -all"`. With `DNS_PROVIDER` set, the provisioner publishes it and the mta starts on a later restart.
+
+**mta refuses to start with `… records, keep one`.** A name publishes two records of one kind: SPF at `<your-domain>` or `mail.<your-domain>`, or the record at `_dmarc`, `_mta-sts` or `_smtp._tls`. The message lists what it found. Delete all but one at your DNS provider; before deleting an SPF record, copy into the remaining one any sender that only the other lists. With `DNS_PROVIDER` set, delete the extra record by hand: the provisioner adds its own beside it.
 
 **Forwarded DMARC reports go to spam at the receiver.** Check that the `mail.<your-domain>` TXT record is published, since forwarded mail passes SPF for that name. If your `MTA_ADMIN_EMAIL` provider is still flagging, set up the receiver-side opt-in TXT (RFC 7489 §7.1) — see the DNS records section above.
 

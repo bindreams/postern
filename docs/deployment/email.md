@@ -232,7 +232,7 @@ After a few days of running you should see DMARC aggregate reports landing in yo
 
 **Provisioner warns about "possible leftover records" after upgrading Postern.** The pre-upgrade DNS state did not record which of `<your-domain>` / `*.<your-domain>` / `mail.<your-domain>` / `mta-sts.<your-domain>` an earlier configuration published, so the upgrade leaves the FQDNs named in the warning untouched. Check your zone: if A/AAAA records exist there and you did not create them yourself, delete them at your DNS provider. Records for currently-enabled subsystems are unaffected.
 
-**mta refuses to start with `SPF mail.<your-domain>: no TXT record`.** Publish `mail.<your-domain>. IN TXT "v=spf1 a -all"`. With `DNS_PROVIDER` set, the provisioner publishes it and the mta starts on a later restart.
+**mta refuses to start with `SPF mail.<your-domain>: no TXT record`.** Publish `mail.<your-domain>. IN TXT "v=spf1 a -all"`. With `DNS_PROVIDER` set, the provisioner publishes it and the mta starts on a later restart. If `docker compose logs provisioner` shows `mta-dns: reconcile step failed`, fix the provider or its token, then run `docker compose up -d --force-recreate provisioner`, which reads `.env` again and tries at once.
 
 **mta refuses to start with `… records, keep one`.** A name publishes two records of one kind: SPF at `<your-domain>` or `mail.<your-domain>`, or the record at `_dmarc`, `_mta-sts` or `_smtp._tls`. The message lists what it found. Delete all but one at your DNS provider; before deleting an SPF record, copy into the remaining one any sender that only the other lists. With `DNS_PROVIDER` set, delete the extra record by hand: the provisioner adds its own beside it.
 

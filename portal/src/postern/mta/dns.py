@@ -229,9 +229,9 @@ def verify(
     if resolved_ip is not None:
         failures.extend(_check_ptr(r, resolved_ip, expected=f"mail.{domain}."))
     _check_a_and_get_ip(r, f"mta-sts.{domain}", failures, expected_ip=nginx_ip)
-    failures.extend(_check_spf(r, domain, "mx"))
-    # Forwarded mail and the mta's HELO name are checked against mail.<domain>, which has no MX of its own.
-    failures.extend(_check_spf(r, f"mail.{domain}", "a"))
+    failures.extend(_check_spf(r, domain))
+    # Receivers check forwarded mail and the mta's HELO name against this one.
+    failures.extend(_check_mail_host_spf(r, f"mail.{domain}"))
     failures.extend(_check_dmarc(r, domain))
     failures.extend(_check_mta_sts(r, domain))
     failures.extend(_check_tls_rpt(r, domain))
@@ -298,37 +298,51 @@ def _check_ptr(resolver: dns.resolver.Resolver, ip: str, *, expected: str) -> li
     return []
 
 
-def _check_spf(resolver: dns.resolver.Resolver, name: str, mechanism: str) -> list[str]:
-    """``name`` must hard-fail (``-all``) every sender but those of a term that authorizes this server.
-
-    Such a term is `a`, `ip4:`, `ip6:`, `mx:` or, where ``mechanism`` is "mx", a bare `mx`: elsewhere the name
-    has no MX record of its own. What a term's argument names is not resolved, so one that names other hosts
-    than this server passes too.
-    """
-    expected = f' (expected "v=spf1 {mechanism} -all")'
-    # RFC 7208 4.5: only a space ends SPF's version.
-    spf, failures = _single_record(resolver, name, "v=spf1", check="SPF", version_end=" ", hint=expected)
+def _check_spf(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
+    txts = _resolve_txt(resolver, domain)
+    if txts is None:
+        return [f"SPF {domain}: no TXT record"]
+    spf = next((t for t in txts if t.lower().startswith("v=spf1")), None)
     if spf is None:
-        return failures
-    terms = spf.lower().split()
-    if "-all" not in terms:
-        return [f'SPF {name}: {spf!r} lacks "-all" (got softfail or other)']
-    if not any(_spf_term_authorizes(term, own_mx=mechanism == "mx") for term in terms):
-        return [f"SPF {name}: {spf!r} has no term that authorizes this server{expected}"]
+        return [f'SPF {domain}: no "v=spf1 ..." TXT (expected "v=spf1 mx -all")']
+    if "-all" not in spf.lower():
+        return [f'SPF {domain}: {spf!r} lacks "-all" (got softfail or other)']
+    if " mx" not in spf.lower() and " ip4:" not in spf.lower() and " ip6:" not in spf.lower():
+        return [f'SPF {domain}: {spf!r} has no mx/ip4/ip6 mechanism']
     return []
 
 
-def _spf_term_authorizes(term: str, *, own_mx: bool) -> bool:
-    term = term.removeprefix("+")
-    if term == "a" or term.startswith(("a:", "a/", "mx:", "ip4:", "ip6:")):
-        return True
-    return own_mx and (term == "mx" or term.startswith("mx/"))
+def _check_mail_host_spf(resolver: dns.resolver.Resolver, mail_host: str) -> list[str]:
+    """``mail_host`` must publish one SPF record, which authorizes this server and hard-fails every other sender.
+
+    A bare ``mx`` does not authorize it: the mail host has no MX record. What a term's argument names is not
+    resolved, so a record that names other hosts than this server passes.
+    """
+    expected = '(expected "v=spf1 a -all")'
+    found = [t for t in _resolve_txt(resolver, mail_host) or [] if re.match(r"v=spf1( |$)", t, re.IGNORECASE)]
+    if not found:
+        return [f"SPF {mail_host}: no SPF record {expected}"]
+    if len(found) > 1:
+        # Receivers treat two as an error, even when one of them is right.
+        return [
+            f"SPF {mail_host}: {len(found)} SPF records, keep one: {', '.join(sorted(map(repr, found)))} {expected}"
+        ]
+    terms = [term.removeprefix("+") for term in found[0].lower().split()]
+    if "-all" not in terms:
+        return [f'SPF {mail_host}: {found[0]!r} lacks "-all" {expected}']
+    if not any(t == "a" or t.startswith(("a:", "a/", "mx:", "ip4:", "ip6:")) for t in terms):
+        return [f"SPF {mail_host}: {found[0]!r} has no term that authorizes this server {expected}"]
+    return []
 
 
 def _check_dmarc(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
-    dmarc, failures = _single_record(resolver, f"_dmarc.{domain}", "v=DMARC1", check="DMARC")
+    txts = _resolve_txt(resolver, f"_dmarc.{domain}")
+    if txts is None:
+        return [f"DMARC _dmarc.{domain}: no TXT record"]
+    dmarc = next((t for t in txts if t.lower().startswith("v=dmarc1")), None)
     if dmarc is None:
-        return failures
+        return [f"DMARC _dmarc.{domain}: no v=DMARC1 TXT"]
+    failures: list[str] = []
     fields = {kv.split("=", 1)[0].strip().lower(): kv.split("=", 1)[1].strip() for kv in dmarc.split(";") if "=" in kv}
     if fields.get("p") != "reject":
         failures.append(f"DMARC _dmarc.{domain}: p={fields.get('p')!r}, expected p=reject")
@@ -340,11 +354,15 @@ def _check_dmarc(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
 
 
 def _check_mta_sts(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
-    sts, failures = _single_record(resolver, f"_mta-sts.{domain}", "v=STSv1", check="MTA-STS")
+    txts = _resolve_txt(resolver, f"_mta-sts.{domain}")
+    if txts is None:
+        return [f"MTA-STS _mta-sts.{domain}: no TXT record"]
+    sts = next((t for t in txts if t.lower().startswith("v=stsv1")), None)
     if sts is None:
-        return failures
+        return [f"MTA-STS _mta-sts.{domain}: no v=STSv1 TXT"]
     if "id=" not in sts.lower():
         return [f"MTA-STS _mta-sts.{domain}: missing id= field"]
+    failures: list[str] = []
     try:
         with urllib.request.urlopen(  # noqa: S310 - https only by URL scheme below
             f"https://mta-sts.{domain}/.well-known/mta-sts.txt",
@@ -364,9 +382,12 @@ def _check_mta_sts(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
 
 
 def _check_tls_rpt(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
-    rpt, failures = _single_record(resolver, f"_smtp._tls.{domain}", "v=TLSRPTv1", check="TLS-RPT")
+    txts = _resolve_txt(resolver, f"_smtp._tls.{domain}")
+    if txts is None:
+        return [f"TLS-RPT _smtp._tls.{domain}: no TXT record"]
+    rpt = next((t for t in txts if t.lower().startswith("v=tlsrptv1")), None)
     if rpt is None:
-        return failures
+        return [f"TLS-RPT _smtp._tls.{domain}: no v=TLSRPTv1 TXT"]
     if "rua=" not in rpt.lower():
         return [f"TLS-RPT _smtp._tls.{domain}: no rua= field"]
     return []
@@ -416,31 +437,6 @@ def _resolve_txt(resolver: dns.resolver.Resolver, name: str) -> list[str] | None
         # dnspython returns each TXT record as a list of byte strings; concat per-record.
         out.append(b"".join(r.strings).decode("utf-8", errors="replace"))
     return out
-
-
-def _single_record(
-    resolver: dns.resolver.Resolver,
-    name: str,
-    version: str,
-    *,
-    check: str,
-    version_end: str = r"[\s;]",
-    hint: str = "",
-) -> tuple[str | None, list[str]]:
-    """The one TXT record at ``name`` that begins with ``version``, or ``None`` and the failure to report.
-
-    More than one is a failure: receivers ignore or reject a name that publishes two.
-    """
-    txts = _resolve_txt(resolver, name)
-    if txts is None:
-        return None, [f"{check} {name}: no TXT record{hint}"]
-    found = [t for t in txts if re.match(rf"{re.escape(version)}(?:{version_end}|$)", t, re.IGNORECASE)]
-    if not found:
-        return None, [f"{check} {name}: no {version} TXT{hint}"]
-    if len(found) > 1:
-        listed = ", ".join(sorted(map(repr, found)))
-        return None, [f"{check} {name}: {len(found)} {version} records, keep one: {listed}{hint}"]
-    return found[0], []
 
 
 def _parse_dkim_fields(txt: str) -> list[tuple[str, str]]:

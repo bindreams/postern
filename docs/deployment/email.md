@@ -97,7 +97,9 @@ The built-in MTA has no mailboxes. It takes mail from other servers for `postmas
 
 Forwarded mail leaves with the envelope sender `forwarded@mail.<your-domain>`, so SPF passes for `mail.<your-domain>`. Under the published `aspf=s` that does not align with `<your-domain>`: a message that forges a `From:` at exactly `<your-domain>` fails DMARC at your mailbox provider.
 
-When `<your-domain>` is a subdomain, such as `postern.example.com`, a forged `From:` at the parent domain (`example.com`), or at a sibling (`news.example.com`), passes DMARC if the DMARC record that applies to that domain has relaxed SPF alignment, which is the default. To stop it, add `aspf=s` to that record. The setting applies to all of that domain's mail, so mail that passes only by an envelope sender at another subdomain (a newsletter service, for example) needs an aligned DKIM signature first.
+This rests on exactly one DMARC record at `_dmarc.<your-domain>`. Receivers treat two as none, and the forged message is then not refused. Check with `dig TXT _dmarc.<your-domain>` after the first deployment and after changing `MTA_ADMIN_EMAIL`, which rewrites the record. If there are two, delete the one that `docker compose exec portal postern mta show-dns` does not print.
+
+A forged `From:` at any other name under the same registered domain passes DMARC if the DMARC record that applies to that name has relaxed SPF alignment, which is the default. For `postern.example.com` these are its parent `example.com`, siblings such as `news.example.com`, and names below it. To stop it, add `aspf=s` to that record. The setting applies to all mail the record covers, so mail that passes only by an envelope sender at another subdomain (a newsletter service, for example) needs an aligned DKIM signature first.
 
 Forwarding has these limits:
 
@@ -232,9 +234,9 @@ After a few days of running you should see DMARC aggregate reports landing in yo
 
 **Provisioner warns about "possible leftover records" after upgrading Postern.** The pre-upgrade DNS state did not record which of `<your-domain>` / `*.<your-domain>` / `mail.<your-domain>` / `mta-sts.<your-domain>` an earlier configuration published, so the upgrade leaves the FQDNs named in the warning untouched. Check your zone: if A/AAAA records exist there and you did not create them yourself, delete them at your DNS provider. Records for currently-enabled subsystems are unaffected.
 
-**mta refuses to start with `SPF mail.<your-domain>: no TXT record`.** Publish `mail.<your-domain>. IN TXT "v=spf1 a -all"`. With `DNS_PROVIDER` set, the provisioner publishes it and the mta starts on a later restart. If `docker compose logs provisioner` shows `mta-dns: reconcile step failed`, fix the provider or its token, then run `docker compose up -d --force-recreate provisioner`, which reads `.env` again and tries at once.
+**mta refuses to start with `SPF mail.<your-domain>: no SPF record`.** Publish `mail.<your-domain>. IN TXT "v=spf1 a -all"`. With `DNS_PROVIDER` set, the provisioner publishes it and the mta starts on a later restart. If `docker compose logs provisioner` shows `mta-dns: reconcile step failed`, fix the provider or its token, then run `docker compose up -d --force-recreate provisioner`, which reads `.env` again and tries at once.
 
-**mta refuses to start with `… records, keep one`.** A name publishes two records of one kind: SPF at `<your-domain>` or `mail.<your-domain>`, or the record at `_dmarc`, `_mta-sts` or `_smtp._tls`. The message lists what it found. Delete all but one at your DNS provider; before deleting an SPF record, copy into the remaining one any sender that only the other lists. With `DNS_PROVIDER` set, delete the extra record by hand: the provisioner adds its own beside it.
+**mta refuses to start with `SPF mail.<your-domain>: 2 SPF records, keep one`.** Receivers treat two SPF records at one name as an error. Delete one at your DNS provider. The one you keep must authorize this server; copy into it any sender that only the other lists.
 
 **Forwarded DMARC reports go to spam at the receiver.** Check that the `mail.<your-domain>` TXT record is published, since forwarded mail passes SPF for that name. If your `MTA_ADMIN_EMAIL` provider is still flagging, set up the receiver-side opt-in TXT (RFC 7489 §7.1) — see the DNS records section above.
 

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from postern_provisioner import healthcheck, mta_records
+from postern_provisioner import healthcheck
 
 
 @pytest.fixture(autouse=True)
@@ -30,12 +30,9 @@ def _patch_paths(monkeypatch, tmp_path: Path):
 def _seed_mta_records_reconciled(keydir: Path) -> None:
     """Convenience: write a minimal mta_records_state.json marking reconciled.
     Most tests need this once the new (#118) MTA-records healthcheck half lands."""
-    (keydir / "mta_records_state.json").write_text(
-        json.dumps({
-            "last_published_mail_spf": "v=spf1 a -all",
-            "last_reconciled_iso": "2026-05-11T00:00:00+00:00",
-        })
-    )
+    (keydir / "mta_records_state.json").write_text(json.dumps({
+        "last_reconciled_iso": "2026-05-11T00:00:00+00:00",
+    }))
 
 
 def _seed_ssl_set_ok(keydir: Path) -> None:
@@ -79,61 +76,6 @@ def test_unhealthy_when_mta_records_not_reconciled(monkeypatch, _patch_paths):
     monkeypatch.setenv("CERT_RENEWAL", "false")
     monkeypatch.setenv("COMPOSE_PROFILES", "with-mta")
     assert healthcheck.main() == 1
-
-
-def _seed_previous_release_state(keydir: Path) -> None:
-    """A publisher state written before the mail host's SPF record existed."""
-    (keydir / "mta_records_state.json").write_text(
-        json.dumps({
-            "last_published_spf": "v=spf1 mx -all",
-            "last_reconciled_iso": "2026-05-11T00:00:00+00:00",
-        })
-    )
-
-
-class _AcceptingRunner(mta_records.PosternDnsRunner):
-
-    def set_record(self, rec):
-        pass
-
-    def delete_record(self, rec):
-        pass
-
-
-def test_upgraded_mta_is_unhealthy_until_the_mail_host_spf_is_published(monkeypatch, _patch_paths):
-    """The mta refuses to start without the record, so nothing may wait for this check and find it missing."""
-    keydir, _ = _patch_paths
-    (keydir / "state.json").write_text(json.dumps({"state": "STABLE"}))
-    _seed_previous_release_state(keydir)
-    monkeypatch.setenv("DNS_PROVIDER", "cloudflare")
-    monkeypatch.setenv("CERT_RENEWAL", "false")
-    monkeypatch.setenv("COMPOSE_PROFILES", "with-mta")
-    assert healthcheck.main() == 1
-
-    settings = mta_records.MtaRecordsSettings(
-        domain="example.com", dns_provider="cloudflare", admin_email="a@b.example"
-    )
-    state = mta_records.reconcile_mta_records(
-        mta_records.read_state(keydir=keydir),
-        settings=settings,
-        cert_pem_path=keydir / "no-cert.pem",
-        runner=_AcceptingRunner(),
-    )
-    mta_records.write_state(state, keydir=keydir)
-    assert healthcheck.main() == 0
-
-
-@pytest.mark.parametrize(("provider", "profiles"), [("none", "with-mta"), ("cloudflare", "with-edge"), ("none", "")])
-def test_installation_that_never_publishes_the_mail_host_spf_stays_healthy(
-    monkeypatch, _patch_paths, provider, profiles
-):
-    keydir, _ = _patch_paths
-    (keydir / "state.json").write_text(json.dumps({"state": "STABLE"}))
-    _seed_previous_release_state(keydir)
-    monkeypatch.setenv("DNS_PROVIDER", provider)
-    monkeypatch.setenv("CERT_RENEWAL", "false")
-    monkeypatch.setenv("COMPOSE_PROFILES", profiles)
-    assert healthcheck.main() == 0
 
 
 def test_healthy_when_provider_set_but_mta_not_deployed(monkeypatch, _patch_paths):

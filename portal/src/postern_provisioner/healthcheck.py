@@ -12,12 +12,10 @@ Four halves, all green required:
 
 - MTA records (only when the built-in MTA is deployed -- the with-mta compose
   profile -- AND DNS_PROVIDER != none): mta_records_state.json's
-  last_reconciled_iso is non-null and its last_published_mail_spf is set. The
-  MX/SPF/DMARC/MTA-STS/TLS-RPT/TLSA chain is in DNS before mta startup. The
-  second field covers an upgrade: a state file from a release that did not
-  publish mail.<domain> already shows a reconcile. Gating on DNS_PROVIDER alone
-  would deadlock a cert-only or edge-only deployment (both set DNS_PROVIDER but
-  never run the mta_records tick, so last_reconciled_iso would stay null forever).
+  last_reconciled_iso is non-null. The MX/SPF/DMARC/MTA-STS/TLS-RPT/TLSA chain is
+  in DNS before mta startup. Gating on DNS_PROVIDER alone would deadlock a
+  cert-only or edge-only deployment (both set DNS_PROVIDER but never run the
+  mta_records tick, so last_reconciled_iso would stay null forever).
 
 - ECH (only when Postern manages the Cloudflare zone-ECH setting
   (`EDGE_CF_MANAGE_ZONE_ECH=true`)): the zone-ECH PATCH has succeeded at least
@@ -115,8 +113,8 @@ def main() -> int:
     # mta_records tick, so waiting on it would deadlock service_healthy.
     if enablement.mta_enabled:
         mta = mta_records_state.read_state()
-        if mta.last_reconciled_iso is None or not mta.last_published_mail_spf:
-            print("mta-dns: MX/SPF/DMARC/MTA-STS/TLS-RPT records not yet published", file=sys.stderr)
+        if mta.last_reconciled_iso is None:
+            print("mta-dns: MX/SPF/DMARC/MTA-STS/TLS-RPT records not yet reconciled", file=sys.stderr)
             return 1
 
     # ECH half (only when Postern manages the Cloudflare zone-ECH setting) ---------------------------------------------

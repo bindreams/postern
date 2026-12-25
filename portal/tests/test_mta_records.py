@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import pytest
@@ -116,6 +116,33 @@ def test_mta_sts_id_appears_in_txt_record():
     assert f"id={expected_id}" in sts_rec.args[0]
 
 
+# State fields =========================================================================================================
+def test_every_record_has_a_state_field_of_its_own():
+    records = mta_dns.expected_records_structured("example.com", admin_email="ops@example.net", tlsa_cert_hex="ab" * 32)
+    used = [mta_driver._state_field("example.com", record) for record in records]
+    declared = [f.name for f in fields(mta_driver.MtaRecordsState) if f.name.startswith("last_published_")]
+    assert sorted(used) == sorted(declared)
+
+
+@pytest.mark.parametrize(("name", "type"), [("new.example.com", "TXT"), ("example.com", "TLSA")])
+def test_a_record_without_a_state_field_is_an_error(name, type):
+    with pytest.raises(KeyError):
+        mta_driver._state_field("example.com", mta_dns.MtaRecord(name=name, type=type, args=("x", )))
+
+
+def test_nothing_is_published_when_a_record_has_no_state_field(monkeypatch):
+    """What a tick published before the error would be published again by every later one."""
+    known = mta_dns.expected_records_structured("example.com", admin_email="ops@example.com")
+    unknown = mta_dns.MtaRecord(name="new.example.com", type="TXT", args=("x", ))
+    monkeypatch.setattr(mta_dns, "expected_records_structured", lambda *_, **__: [*known, unknown])
+    runner = FakeRunner()
+    with pytest.raises(KeyError):
+        mta_driver.reconcile_mta_records(
+            mta_driver.MtaRecordsState(), settings=_settings(), cert_pem_path=Path("/nonexistent"), runner=runner
+        )
+    assert runner.set_calls == []
+
+
 # Reconciler ===========================================================================================================
 def test_reconcile_publishes_everything_on_first_tick():
     runner = FakeRunner()
@@ -145,7 +172,7 @@ def test_reconcile_skips_when_state_matches(tmp_path):
     expected = mta_dns.expected_records_structured("example.com", admin_email="ops@example.com")
     state = mta_driver.MtaRecordsState(last_reconciled_iso="2026-05-11T00:00:00+00:00", )
     for rec in expected:
-        mta_driver._set_last_published(state, "example.com", rec.name, rec.type, " ".join(rec.args))
+        setattr(state, mta_driver._state_field("example.com", rec), " ".join(rec.args))
     new = mta_driver.reconcile_mta_records(
         state, settings=_settings(), cert_pem_path=Path("/nonexistent"), runner=runner
     )

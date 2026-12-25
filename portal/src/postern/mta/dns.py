@@ -2,12 +2,14 @@
 
 `expected_records()` produces the canonical zone-file strings the deployer
 must publish (display layer). `expected_records_structured()` returns the
-same record set as typed dataclasses, consumed by the MTA-records reconciler
-in [postern_provisioner.mta_records]. The two stay in sync because
-`expected_records()` derives its strings from the structured output.
+records the MTA-records reconciler in [postern_provisioner.mta_records]
+publishes, as typed dataclasses. The two stay in sync because
+`expected_records()` derives its strings from the structured output; it adds
+A, PTR and DKIM, which that list does not have, and does not show TLSA.
 
-`verify()` resolves and checks each record, returning a list of failure
-messages (empty list on pass).
+`verify()` checks the records the mta needs to start and returns failure
+messages (empty list on pass). It does not check the SPF record at
+mail.<domain>, on purpose.
 """
 
 from __future__ import annotations
@@ -146,7 +148,6 @@ def expected_records(
     admin_email: str,
     server_ip: str | None = None,
     nginx_ip: str | None = None,
-    mta_sts_id: str | None = None,
 ) -> dict[str, list[str]]:
     """Return the canonical DNS records the deployer must publish.
 
@@ -154,9 +155,16 @@ def expected_records(
     `dkim_pubkey_by_selector` maps active selector name -> base64 public key.
     During rotation overlap, this dict has two entries; otherwise one.
     """
+    published = {(r.name, r.type): r for r in expected_records_structured(domain, admin_email=admin_email)}
+
+    def txt(name: str) -> str:
+        [content] = published[name, "TXT"].args
+        return f'{name}.\tIN TXT\t"{content}"'
+
     records: dict[str, list[str]] = {}
 
-    records["MX"] = [f"{domain}.\tIN MX\t10 mail.{domain}."]
+    preference, target = published[domain, "MX"].args
+    records["MX"] = [f"{domain}.\tIN MX\t{preference} {target}."]
 
     a_lines = []
     if server_ip:
@@ -178,23 +186,10 @@ def expected_records(
     else:
         records["PTR"] = [f"<reverse-of-server-ip>\tIN PTR\tmail.{domain}."]
 
-    records["SPF"] = [
-        f'{domain}.\tIN TXT\t"v=spf1 mx -all"',
-        f'mail.{domain}.\tIN TXT\t"v=spf1 a -all"',
-    ]
-
-    admin_for_dmarc = _encode_email(admin_email or f"postmaster@{domain}")
-    records["DMARC"] = [
-        f'_dmarc.{domain}.\tIN TXT\t'
-        f'"v=DMARC1; p=reject; adkim=s; aspf=s; '
-        f'rua=mailto:{admin_for_dmarc}; ruf=mailto:{admin_for_dmarc}"'
-    ]
-
-    sts_id = mta_sts_id or "<unix-ts-or-version>"
-    records["MTA-STS"] = [f'_mta-sts.{domain}.\tIN TXT\t"v=STSv1; id={sts_id}"']
-
-    admin_for_tlsrpt = _encode_email(admin_email or f"tls-rpt@{domain}")
-    records["TLS-RPT"] = [f'_smtp._tls.{domain}.\tIN TXT\t"v=TLSRPTv1; rua=mailto:{admin_for_tlsrpt}"']
+    records["SPF"] = [txt(domain), txt(f"mail.{domain}")]
+    records["DMARC"] = [txt(f"_dmarc.{domain}")]
+    records["MTA-STS"] = [txt(f"_mta-sts.{domain}")]
+    records["TLS-RPT"] = [txt(f"_smtp._tls.{domain}")]
 
     dkim_lines = []
     for selector, pubkey in sorted(dkim_pubkey_by_selector.items()):

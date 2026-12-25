@@ -1,5 +1,7 @@
 """Tests for postern.mta.dns -- DNS record rendering + verification."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import dns.exception
@@ -81,7 +83,7 @@ class TestExpectedRecords:
 
     def test_mx_points_at_mail_subdomain(self):
         records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
-        assert f"10 mail.{DOMAIN}." in records["MX"][0]
+        assert records["MX"] == [f"{DOMAIN}.\tIN MX\t10 mail.{DOMAIN}."]
 
     def test_dmarc_uses_admin_email_with_strict_alignment(self):
         records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
@@ -100,17 +102,18 @@ class TestExpectedRecords:
         records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
         assert f'mail.{DOMAIN}.\tIN TXT\t"v=spf1 a -all"' in records["SPF"]
 
-    def test_report_addresses_are_shown_as_they_are_published(self):
-        # An operator tells an outdated record from the published one by comparing them with this.
+    def test_every_published_txt_record_is_shown_as_it_is_published(self):
+        # Operators compare show-dns with their zone to find outdated records.
         admin = "ops+mail@example.net"
-        shown = mta_dns.expected_records(DOMAIN, {}, admin_email=admin)
-        published = mta_dns.expected_records_structured(DOMAIN, admin_email=admin)
-        for check, name in (("DMARC", f"_dmarc.{DOMAIN}"), ("TLS-RPT", f"_smtp._tls.{DOMAIN}")):
-            [record] = [r for r in published if r.name == name]
-            assert f'"{record.args[0]}"' in shown[check][0]
+        records = mta_dns.expected_records(DOMAIN, {}, admin_email=admin)
+        shown = [line for lines in records.values() for line in lines]
+        published = [r for r in mta_dns.expected_records_structured(DOMAIN, admin_email=admin) if r.type == "TXT"]
+        assert published
+        for record in published:
+            assert f'{record.name}.\tIN TXT\t"{record.args[0]}"' in shown
 
     def test_the_mail_hosts_spf_is_published_last(self):
-        # A publisher tick ends at the first record it cannot set, and only forwarded mail needs this one.
+        # So a record the provider rejects cannot be held back by this one.
         records = mta_dns.expected_records_structured(DOMAIN, admin_email=ADMIN, tlsa_cert_hex="ab" * 32)
         assert (records[-1].name, records[-1].type) == (f"mail.{DOMAIN}", "TXT")
 
@@ -167,15 +170,22 @@ def _good_answers(*, ip="203.0.113.10", pubkey=PUBKEY):
     }
 
 
+@contextmanager
+def _policy_served() -> Iterator[None]:
+    """The MTA-STS policy file is fetched with the right content."""
+    with patch.object(mta_dns, "urllib") as mock_urllib:
+        mock_urllib.request.urlopen.return_value.__enter__.return_value.read.return_value = (
+            f"version: STSv1\nmode: enforce\nmx: mail.{DOMAIN}\nmax_age: 604800".encode()
+        )
+        mock_urllib.error = type("E", (), {"URLError": Exception, "HTTPError": Exception})
+        yield
+
+
 class TestVerify:
 
     def test_pass_when_all_records_correct(self):
         resolver = _fake_resolver(_good_answers())
-        with patch.object(mta_dns, "urllib") as mock_urllib:
-            mock_urllib.request.urlopen.return_value.__enter__.return_value.read.return_value = (
-                f"version: STSv1\nmode: enforce\nmx: mail.{DOMAIN}\nmax_age: 604800".encode()
-            )
-            mock_urllib.error = type("E", (), {"URLError": Exception, "HTTPError": Exception})
+        with _policy_served():
             failures = mta_dns.verify(
                 DOMAIN,
                 {"postern-2026-04": PUBKEY},
@@ -223,9 +233,9 @@ class TestVerify:
 
     def test_the_mta_starts_without_the_mail_hosts_spf(self):
         # Only forwarded mail needs that record; login codes must not wait for it.
-        with patch.object(mta_dns, "urllib"):
+        with _policy_served():
             failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(_good_answers()))
-        assert not any("SPF" in f for f in failures), failures
+        assert failures == []
 
     def test_dkim_pubkey_mismatch_reports_failure(self):
         ans = _good_answers()

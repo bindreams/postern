@@ -28,7 +28,7 @@ import hashlib
 import logging
 import os
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from postern.mta import dns as mta_dns
@@ -185,42 +185,17 @@ def _args_from_signature(type: str, sig: str) -> tuple[str, ...]:
     return tuple(sig.split(" "))
 
 
-def _last_published_for(state: MtaRecordsState, domain: str, name: str, type: str) -> str:
-    """Map a record (name, type) to the corresponding state field."""
-    if type == "MX":
-        return state.last_published_mx
-    if type == "TLSA":
-        return state.last_published_tlsa
-    if type == "TXT":
-        if name.startswith("_dmarc."):
-            return state.last_published_dmarc
-        if name.startswith("_mta-sts."):
-            return state.last_published_mta_sts
-        if name.startswith("_smtp._tls."):
-            return state.last_published_tls_rpt
-        if name == f"mail.{domain}":
-            return state.last_published_mail_spf
-        # apex TXT == SPF
-        return state.last_published_spf
-    return ""
-
-
-def _set_last_published(state: MtaRecordsState, domain: str, name: str, type: str, value: str) -> None:
-    if type == "MX":
-        state.last_published_mx = value
-    elif type == "TLSA":
-        state.last_published_tlsa = value
-    elif type == "TXT":
-        if name.startswith("_dmarc."):
-            state.last_published_dmarc = value
-        elif name.startswith("_mta-sts."):
-            state.last_published_mta_sts = value
-        elif name.startswith("_smtp._tls."):
-            state.last_published_tls_rpt = value
-        elif name == f"mail.{domain}":
-            state.last_published_mail_spf = value
-        else:
-            state.last_published_spf = value
+def _state_field(domain: str, rec: mta_dns.MtaRecord) -> str:
+    """The name of the `MtaRecordsState` field that remembers `rec`. Raises KeyError for a record without one."""
+    return {
+        (domain, "MX"): "last_published_mx",
+        (domain, "TXT"): "last_published_spf",
+        (f"mail.{domain}", "TXT"): "last_published_mail_spf",
+        (f"_dmarc.{domain}", "TXT"): "last_published_dmarc",
+        (f"_mta-sts.{domain}", "TXT"): "last_published_mta_sts",
+        (f"_smtp._tls.{domain}", "TXT"): "last_published_tls_rpt",
+        (f"_25._tcp.mail.{domain}", "TLSA"): "last_published_tlsa",
+    }[rec.name, rec.type]
 
 
 def reconcile_mta_records(
@@ -245,28 +220,19 @@ def reconcile_mta_records(
     (cert renewals change the pubkey by default).
     """
     now = now or dt.datetime.now(dt.timezone.utc)
-    new_state = MtaRecordsState(
-        schema_version=SCHEMA_VERSION,
-        last_published_mx=state.last_published_mx,
-        last_published_spf=state.last_published_spf,
-        last_published_mail_spf=state.last_published_mail_spf,
-        last_published_dmarc=state.last_published_dmarc,
-        last_published_mta_sts=state.last_published_mta_sts,
-        last_published_tls_rpt=state.last_published_tls_rpt,
-        last_published_tlsa=state.last_published_tlsa,
-        last_reconciled_iso=state.last_reconciled_iso,
-        consecutive_failures=state.consecutive_failures,
-    )
+    new_state = replace(state, schema_version=SCHEMA_VERSION)
 
     tlsa_hex = compute_tlsa_cert_hex(cert_pem_path)
     desired = mta_dns.expected_records_structured(
         settings.domain, admin_email=settings.admin_email, tlsa_cert_hex=tlsa_hex
     )
+    # Before publishing: an error in the middle would lose the state of what was already published.
+    state_fields = [_state_field(settings.domain, rec) for rec in desired]
 
     try:
-        for rec in desired:
+        for rec, state_field in zip(desired, state_fields, strict=True):
             want_sig = _record_signature(rec)
-            have_sig = _last_published_for(state, settings.domain, rec.name, rec.type)
+            have_sig = getattr(state, state_field)
             if have_sig == want_sig:
                 continue  # already in sync
             # Drift: delete the previously-published version before publishing the new one.
@@ -286,7 +252,7 @@ def reconcile_mta_records(
                     )
             runner.set_record(rec)
             logger.info("mta-dns: published %s %s -> %s", rec.type, rec.name, want_sig)
-            _set_last_published(new_state, settings.domain, rec.name, rec.type, want_sig)
+            setattr(new_state, state_field, want_sig)
 
         # If TLSA was previously published but the cert is now gone (e.g. operator
         # rolled back, or we lost the volume), the desired-records list won't

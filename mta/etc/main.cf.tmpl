@@ -18,8 +18,8 @@ compatibility_level = 3.6
 smtpd_helo_required = yes
 smtpd_helo_restrictions = permit_mynetworks, reject_invalid_helo_hostname, reject_non_fqdn_helo_hostname
 smtpd_sender_restrictions = reject_non_fqdn_sender, reject_unknown_sender_domain
-smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
-smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination, reject_non_fqdn_recipient
+smtpd_relay_restrictions = permit_mynetworks, check_recipient_access lmdb:/etc/postfix/local_recipients, reject_unauth_destination
+smtpd_recipient_restrictions = permit_mynetworks, check_recipient_access lmdb:/etc/postfix/local_recipients, reject_unauth_destination, reject_non_fqdn_recipient
 disable_vrfy_command = yes
 
 # Inbound TLS (port 25) ------------------------------------------------------------------------------------------------
@@ -54,21 +54,15 @@ smtp_host_lookup = dns
 smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
 
 # Local-delivery scope -------------------------------------------------------------------------------------------------
-# Only the four named addresses are accepted at SMTP RCPT TO. They are virtual-aliased
-# to MTA_ADMIN_EMAIL by /etc/postfix/virtual; nothing is delivered locally.
-local_recipient_maps = lmdb:/etc/postfix/local_recipients
+# Not virtual_alias_domains = DOMAIN: it would also refuse submission to other addresses at DOMAIN, which another MX
+# may serve. Hence check_recipient_access above.
+# Only an address literal (root@[<own address>]) is local here. local_recipient_maps could not refuse them all: Postfix
+# exempts postmaster, mailer-daemon and double-bounce from it.
+local_transport = error:5.1.1 no local mailboxes
+# By default this is double-bounce@DOMAIN, which Postfix then accepts from anyone. Nothing here verifies addresses.
+address_verify_sender = <>
 virtual_alias_maps = lmdb:/etc/postfix/virtual
 mailbox_command =
-
-# SRS envelope-sender rewriting ----------------------------------------------------------------------------------------
-# PostSRSd 2.x exposes a single socketmap on port 10003 with two lookup tables:
-# `forward` (rewrites outbound envelope sender) and `reverse` (rewrites bounce
-# envelope recipient back to the original). The 1.x dual-port (forward-port
-# 10001 / reverse-port 10002) interface is no longer supported.
-sender_canonical_maps = socketmap:inet:127.0.0.1:10003:forward
-sender_canonical_classes = envelope_sender
-recipient_canonical_maps = socketmap:inet:127.0.0.1:10003:reverse
-recipient_canonical_classes = envelope_recipient
 
 # OpenDKIM milter -- tempfail (queue) instead of accept (send unsigned). An unsigned
 # outbound from this MTA defeats DMARC p=reject; queueing until opendkim is up is safer.

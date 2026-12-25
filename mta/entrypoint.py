@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""mta entrypoint -- starts Unbound, postsrsd, mta-sts-daemon, opendkim, then Postfix.
+"""mta entrypoint -- starts Unbound, mta-sts-daemon, opendkim, then Postfix.
 
 Reads env, renders config templates, waits for the provisioner to have generated
-the initial DKIM keypair (via state.json on the shared volume), verifies DNS
-records (refusing to start if MTA_VERIFY_DNS=true and any are missing), then
-execs `postfix start-fg`.
+the initial DKIM keypair (via state.json on the shared volume), verifies the DNS
+records it needs to start (if MTA_VERIFY_DNS=true), then execs `postfix start-fg`.
+The SPF record at mail.<domain> is not one of them, on purpose.
 
 Watches /var/lib/opendkim/.reload-opendkim in the background and HUPs opendkim
 when the provisioner advances the rotation state machine.
@@ -58,11 +58,16 @@ def _validate_admin_email(email: str, domain: str) -> None:
     if not addr or "@" not in addr:
         die(f"MTA_ADMIN_EMAIL={email!r} is not a valid email address")
     local, host = addr.rsplit("@", 1)
-    if host.lower() == domain.lower():
+    if host.lower() in (domain.lower(), f"mail.{domain}".lower()):
         die(
-            f"MTA_ADMIN_EMAIL ({email}) is on the same domain ({domain}) -- this would create "
+            f"MTA_ADMIN_EMAIL ({email}) is at {host}, whose mail comes to this mta -- this would create "
             f"a forwarding loop. Use an external mailbox you read."
         )
+
+
+def bounce_local_part(smtp_from: str) -> str:
+    """The local part of ``SMTP_FROM``, where bounces of login codes go; ``noreply`` if it has none."""
+    return (parseaddr(smtp_from)[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
 
 
 def die(msg: str) -> NoReturn:
@@ -71,11 +76,59 @@ def die(msg: str) -> NoReturn:
 
 
 # Template rendering ===================================================================================================
-def render_template(name: str, dest: Path, **vars: str) -> None:
-    body = (TEMPLATE_DIR / name).read_text(encoding="utf-8")
+def render_template(name: str, dest: Path, *, template_dir: Path = TEMPLATE_DIR, **vars: str) -> None:
+    body = (template_dir / name).read_text(encoding="utf-8")
     rendered = string.Template(body).substitute(vars)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(rendered, encoding="utf-8")
+
+
+def forwarded_sender(domain: str) -> str:
+    """The envelope sender of forwarded mail. The mta's own bounces of it come here; other servers are refused."""
+    return f"forwarded@mail.{domain}"
+
+
+def render_role_tables(
+    virtual: Path,
+    recipients: Path,
+    *,
+    domain: str,
+    bounce_local_part: str,
+    admin_email: str,
+    template_dir: Path = TEMPLATE_DIR,
+) -> None:
+    """Render the virtual alias table and the table of recipients admitted from other servers.
+
+    Both list the role addresses. Only the alias table has ``forwarded_sender(domain)``, which nobody is admitted to.
+    Without ``admin_email`` both are empty. That does not refuse a bare ``<postmaster>``, which Postfix accepts before
+    it reads any table; ``port_25_clients`` does.
+    """
+    local_parts = ["postmaster", "abuse", "tls-rpt", bounce_local_part] if admin_email else []
+    roles = [f"{local_part}@{domain}" for local_part in dict.fromkeys(local_parts)]
+    aliased = [*roles, forwarded_sender(domain)] if admin_email else []
+    render_template(
+        "virtual.tmpl",
+        virtual,
+        template_dir=template_dir,
+        ALIASES="\n".join(f"{address} {admin_email}" for address in aliased),
+    )
+    render_template(
+        "local_recipients.tmpl",
+        recipients,
+        template_dir=template_dir,
+        RECIPIENTS="\n".join(f"{address} OK" for address in roles),
+    )
+
+
+def port_25_clients(admin_email: str) -> str:
+    """The master.cf options that refuse other servers when there is no ``admin_email`` to forward their mail to.
+
+    They must be refused on connecting: by the default ``smtpd_delay_reject=yes`` the refusal waits for RCPT, where
+    Postfix lets a bare ``<postmaster>`` past every restriction.
+    """
+    if admin_email:
+        return ""
+    return "  -o smtpd_delay_reject=no\n  -o smtpd_client_restrictions=permit_mynetworks,reject"
 
 
 def regenerate_opendkim_tables(state: dict, submit_cidr: str) -> None:
@@ -186,17 +239,6 @@ def start_unbound() -> subprocess.Popen:
     die("Unbound did not start within 30s")
 
 
-def start_postsrsd() -> subprocess.Popen:
-    # postsrsd 2.x uses `-C <file>` for the config file (lowercase `-c` is the
-    # chroot directory). Earlier versions accepted `-c` for both -- update if
-    # the Alpine package downgrades.
-    return subprocess.Popen(
-        ["postsrsd", "-C", "/etc/postsrsd.conf"],
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-    )
-
-
 def start_mta_sts_daemon() -> subprocess.Popen:
     # The pip package `postfix-mta-sts-resolver` installs entry points named
     # `mta-sts-daemon` and `mta-sts-query` (no `postfix-` prefix).
@@ -267,15 +309,16 @@ def main() -> NoReturn:
     except ValueError as e:
         die(str(e))
     admin_email = os.environ.get("MTA_ADMIN_EMAIL", "").strip()
-    bounce_local_part = (parseaddr(os.environ.get("SMTP_FROM", ""))[1] or "noreply@x").rsplit("@", 1)[0] or "noreply"
     dkim_selector_prefix = os.environ.get("MTA_DKIM_SELECTOR_PREFIX", "s")
     mta_submit_cidr = _require("MTA_SUBMIT_CIDR")
     e2e_transport_override = os.environ.get("MTA_E2E_TRANSPORT_OVERRIDE", "").strip()
 
-    if verify_dns_enabled:
-        if not admin_email:
-            die("MTA_ADMIN_EMAIL is required in production (set MTA_VERIFY_DNS=false to bypass)")
+    if admin_email:
         _validate_admin_email(admin_email, domain)
+    elif verify_dns_enabled:
+        die("MTA_ADMIN_EMAIL is required in production (set MTA_VERIFY_DNS=false to bypass)")
+    else:
+        logger.warning("no address takes mail from other servers: MTA_ADMIN_EMAIL is not set")
 
     logger.info("waiting for provisioner to generate initial DKIM key (state.json)...")
     state = wait_for_state()
@@ -290,7 +333,12 @@ def main() -> NoReturn:
         MTA_SUBMIT_CIDR=mta_submit_cidr,
         TRANSPORT_OVERRIDE=transport_override_block,
     )
-    render_template("master.cf.tmpl", Path("/etc/postfix/master.cf"))
+    render_template(
+        "master.cf.tmpl",
+        Path("/etc/postfix/master.cf"),
+        FORWARDED_SENDER=forwarded_sender(domain),
+        PORT_25_CLIENTS=port_25_clients(admin_email),
+    )
     render_template("openssl.cnf.tmpl", Path("/etc/postfix/openssl.cnf"))
     render_template(
         "opendkim.conf.tmpl",
@@ -298,24 +346,13 @@ def main() -> NoReturn:
         DOMAIN=domain,
     )
     render_template("unbound.conf.tmpl", Path("/etc/unbound/unbound.conf"))
-    render_template(
-        "postsrsd.conf.tmpl",
-        Path("/etc/postsrsd.conf"),
-        DOMAIN=domain,
-    )
     render_template("mta-sts-daemon.yml.tmpl", Path("/etc/mta-sts-daemon.yml"))
-    render_template(
-        "virtual.tmpl",
+    render_role_tables(
         Path("/etc/postfix/virtual"),
-        DOMAIN=domain,
-        BOUNCE_LOCAL_PART=bounce_local_part,
-        MTA_ADMIN_EMAIL=admin_email or f"postmaster@{domain}",
-    )
-    render_template(
-        "local_recipients.tmpl",
         Path("/etc/postfix/local_recipients"),
-        DOMAIN=domain,
-        BOUNCE_LOCAL_PART=bounce_local_part,
+        domain=domain,
+        bounce_local_part=bounce_local_part(os.environ.get("SMTP_FROM", "")),
+        admin_email=admin_email,
     )
     if e2e_transport_override:
         Path("/etc/postfix/transport").write_text(e2e_transport_override + "\n", encoding="utf-8")
@@ -323,13 +360,6 @@ def main() -> NoReturn:
 
     postmap_hash(Path("/etc/postfix/virtual"))
     postmap_hash(Path("/etc/postfix/local_recipients"))
-
-    # postsrsd-secret: generate if missing.
-    secret_path = KEYDIR / "postsrsd-secret"
-    if not secret_path.exists():
-        secret_path.write_bytes(os.urandom(32))
-        os.chmod(secret_path, 0o600)
-        shutil.chown(secret_path, user="opendkim", group="opendkim")
 
     regenerate_opendkim_tables(state, mta_submit_cidr)
 
@@ -339,10 +369,9 @@ def main() -> NoReturn:
 
     # Start sidecars.
     unbound_proc = start_unbound()
-    postsrsd_proc = start_postsrsd()
     mta_sts_proc = start_mta_sts_daemon()
     opendkim_proc = start_opendkim()
-    logger.info("sidecars up: unbound, postsrsd, mta-sts-daemon, opendkim")
+    logger.info("sidecars up: unbound, mta-sts-daemon, opendkim")
 
     if verify_dns_enabled:
         # Build the validating-Unbound resolver once and reuse it for both the
@@ -368,7 +397,7 @@ def main() -> NoReturn:
 
     threading.Thread(target=_watcher_thread, daemon=True).start()
 
-    # Hand off to Postfix. tini at PID 1 reaps unbound/postsrsd/mta-sts-daemon/opendkim.
+    # Hand off to Postfix. tini at PID 1 reaps unbound/mta-sts-daemon/opendkim.
     logger.info("execing postfix start-fg")
     os.execvp("postfix", ["postfix", "start-fg"])
 

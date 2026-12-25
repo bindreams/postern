@@ -116,7 +116,7 @@ docker-proxy/
     tests/           # Lua unit suite (run by portal/tests/test_docker_proxy_policy.py)
 
 mta/
-    Dockerfile       # Postfix + opendkim + Unbound + postsrsd + mta-sts-resolver
+    Dockerfile       # Postfix + opendkim + Unbound + mta-sts-resolver
     entrypoint.py    # Renders configs, waits for state.json, verifies DNS, exec's postfix
     etc/             # string.Template config templates
 

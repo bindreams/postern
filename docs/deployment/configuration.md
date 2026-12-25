@@ -35,13 +35,13 @@ Server secret, database, domain, and branding. Branding and GeoIP setup is cover
 
 Where OTP emails are submitted. With the built-in MTA (`with-mta` profile) keep the defaults; for a third-party relay see [email](email.md).
 
-| Variable        | Default               | Description                                                                                                                                                                                                       |
-| --------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SMTP_HOST`     | `localhost`           | Outbound SMTP server. `example.env` sets `mta-submit` — the built-in MTA's internal network alias. Do not point it at the bare `mta` name: that resolves to the wrong network and Postfix rejects the submission. |
-| `SMTP_PORT`     | `465`                 | TLS mode is port-derived: `465` means implicit TLS, `587` means STARTTLS, any other port means plaintext.                                                                                                         |
-| `SMTP_USER`     | `""`                  | SMTP auth username.                                                                                                                                                                                               |
-| `SMTP_PASSWORD` | `""`                  | SMTP auth password.                                                                                                                                                                                               |
-| `SMTP_FROM`     | `noreply@example.com` | `From:` header for OTP emails.                                                                                                                                                                                    |
+| Variable        | Default               | Description                                                                                                                                                                                                                                                                                      |
+| --------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SMTP_HOST`     | `localhost`           | Outbound SMTP server. `example.env` sets `mta-submit` — the built-in MTA's internal network alias. Do not point it at the bare `mta` name: that resolves to the wrong network and Postfix rejects the submission.                                                                                |
+| `SMTP_PORT`     | `465`                 | TLS mode is port-derived: `465` means implicit TLS, `587` means STARTTLS, any other port means plaintext. With the built-in MTA use `587`: it treats mail submitted on `25` as mail from another server, so SPF does not align with `<your-domain>` and late bounces of login codes are refused. |
+| `SMTP_USER`     | `""`                  | SMTP auth username.                                                                                                                                                                                                                                                                              |
+| `SMTP_PASSWORD` | `""`                  | SMTP auth password.                                                                                                                                                                                                                                                                              |
+| `SMTP_FROM`     | `noreply@example.com` | `From:` header for OTP emails. With the built-in MTA it is an address at `<your-domain>`.                                                                                                                                                                                                        |
 
 ## Login and sessions
 
@@ -80,7 +80,7 @@ Active only with the `with-mta` compose profile. DNS records, DKIM rotation, and
 | `MTA_VERIFY_DNS`           | `true`  | The MTA refuses to start if any required DNS record is missing or wrong. Set `false` in dev/CI only.                                                                                                                                                                                                                                                |
 | `MTA_REQUIRE_DNSSEC`       | `auto`  | Tri-state. `auto` probes at startup and enforces DNSSEC if the domain is signed, and refuses to start if the probe gets no usable answer ([details](email.md#dnssec-on-your-sending-domain-strongly-recommended)); `true` always enforces (fail-closed, even on unsigned domains); `false` skips the startup check — dev/CI only, never production. |
 | `MTA_DKIM_SELECTOR_PREFIX` | `s`     | Base of the rotating DKIM selector pair: selectors toggle `<base>1`/`<base>2` across rotations.                                                                                                                                                                                                                                                     |
-| `MTA_ADMIN_EMAIL`          | `""`    | Required in production: postmaster/abuse/tls-rpt/bounce reports are forwarded here. Use a real external mailbox you read — Postern does not host an inbox.                                                                                                                                                                                          |
+| `MTA_ADMIN_EMAIL`          | `""`    | Required in production: postmaster/abuse/tls-rpt/bounce reports are forwarded here. Use a real external mailbox you read — Postern does not host an inbox, and the mta refuses to start with an address at `<your-domain>` or `mail.<your-domain>`.                                                                                                 |
 | `MTA_DKIM_ROTATION_DAYS`   | `180`   | How often the provisioner rotates DKIM keys, when auto-rotation is enabled via `DNS_PROVIDER`.                                                                                                                                                                                                                                                      |
 
 ## DNS provider and certificates
@@ -164,7 +164,7 @@ Set in `.env`:
 ```ini
 DOMAIN=postern.example.com
 SMTP_FROM=Postern VPN <noreply@postern.example.com>
-MTA_ADMIN_EMAIL=ops@postern.example.com   # required when using the built-in MTA
+MTA_ADMIN_EMAIL=you@mailbox.example       # external mailbox, required when using the built-in MTA
 # PRODUCT_NAME=YourBrand                  # optional cosmetic display name
 ```
 

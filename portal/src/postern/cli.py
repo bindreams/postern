@@ -482,7 +482,7 @@ def mta_verify_dns_cmd() -> None:
         for f in all_failures:
             typer.echo(f"FAIL: {f}", err=True)
         raise typer.Exit(1)
-    typer.echo("All DNS records verified.")
+    typer.echo("The DNS records the mta needs to start are verified.")
     if setting == "auto":
         outcome = "enforce" if signed else "skip"
         typer.echo(f"DNSSEC: auto-detect resolved to {outcome} for {settings.domain}")

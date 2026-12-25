@@ -27,7 +27,6 @@ RUN mkdir -p /var/lib/opendkim \
 		'ca-certificates>=20261020-r0' tzdata \
 		"python3~${PYTHON_MINOR}" py3-pip py3-dnspython \
 		unbound \
-		postsrsd \
 		netcat-openbsd \
 	&& PIP_USE_DEPRECATED=legacy-certs PIP_CERT=/etc/ssl/certs/ca-certificates.crt pip install \
 		--break-system-packages postfix-mta-sts-resolver \
@@ -40,11 +39,11 @@ ARG PYTHON_MINOR
 LABEL org.opencontainers.image.source="https://github.com/bindreams/postern"
 LABEL org.opencontainers.image.url="https://github.com/bindreams/postern"
 LABEL org.opencontainers.image.title="postern-mta"
-LABEL org.opencontainers.image.description="Postern MTA (Postfix + opendkim + Unbound + postsrsd + mta-sts-resolver)"
+LABEL org.opencontainers.image.description="Postern MTA (Postfix + opendkim + Unbound + mta-sts-resolver)"
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 # Copy the package tree from the build stage. Mass-copy /etc, /usr, /var so we
-# pick up postfix, opendkim, unbound, postsrsd, and the pip-installed
+# pick up postfix, opendkim, unbound, and the pip-installed
 # postfix-mta-sts-resolver under /usr/lib/python${PYTHON_MINOR}.
 COPY --from=build /etc /etc
 COPY --from=build /usr /usr

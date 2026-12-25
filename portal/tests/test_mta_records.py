@@ -1,6 +1,7 @@
 """Unit tests for the MTA-records reconciler (PR #118)."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import subprocess
 from dataclasses import dataclass, field
@@ -23,6 +24,39 @@ class FakeRunner:
 
     def delete_record(self, rec: mta_dns.MtaRecord) -> None:
         self.delete_calls.append((rec.type, rec.name, rec.args))
+
+
+@dataclass
+class RefusingRunner(FakeRunner):
+    """The provider refuses to delete one record."""
+    refuses: tuple[str, str] = ("", "")  # (type, name)
+
+    def delete_record(self, rec: mta_dns.MtaRecord) -> None:
+        if (rec.type, rec.name) == self.refuses:
+            raise subprocess.CalledProcessError(1, ["postern-dns"], stderr="provider says no")
+        super().delete_record(rec)
+
+
+def _write_cert(path: Path) -> Path:
+    """A minimal self-signed certificate, for the SPKI hash in the TLSA record."""
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test.example")])
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(
+            x509.random_serial_number()
+        ).not_valid_before(datetime.now(timezone.utc) -
+                           timedelta(days=1)).not_valid_after(datetime.now(timezone.utc) +
+                                                              timedelta(days=90)).sign(key, hashes.SHA256())
+    )
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return path
 
 
 def _settings(admin: str = "ops@example.com") -> mta_driver.MtaRecordsSettings:
@@ -255,29 +289,10 @@ def test_reconcile_skips_tlsa_when_cert_missing():
     assert new.last_published_tlsa == ""
 
 
-def test_reconcile_publishes_tlsa_when_cert_present(tmp_path, monkeypatch):
+def test_reconcile_publishes_tlsa_when_cert_present(tmp_path):
     """When a cert is on disk, TLSA appears in the publish set with the
-    SPKI sha256 hex of the leaf. (Uses a minimal self-signed cert fixture.)"""
-    cert_path = tmp_path / "fullchain.pem"
-
-    # Generate a tiny self-signed cert just for SPKI extraction.
-    from datetime import datetime, timedelta, timezone
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test.example")])
-    cert = (
-        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(
-            x509.random_serial_number()
-        ).not_valid_before(datetime.now(timezone.utc) -
-                           timedelta(days=1)).not_valid_after(datetime.now(timezone.utc) +
-                                                              timedelta(days=90)).sign(key, hashes.SHA256())
-    )
-    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    SPKI sha256 hex of the leaf."""
+    cert_path = _write_cert(tmp_path / "fullchain.pem")
 
     runner = FakeRunner()
     state = mta_driver.MtaRecordsState()
@@ -307,6 +322,76 @@ def test_reconcile_failure_increments_counter():
     )
     assert new.consecutive_failures == 3
     assert new.last_reconciled_iso == state.last_reconciled_iso
+
+
+def test_reconcile_keeps_the_old_txt_record_alone_until_it_can_be_deleted(tmp_path, caplog):
+    """A second DMARC record voids the policy and stops the mta, so the new one waits for the old one to go."""
+    ticks = [dt.datetime(2026, 5, day, tzinfo=dt.timezone.utc) for day in (1, 2, 3)]
+    cert_path = tmp_path / "fullchain.pem"
+    first = mta_driver.reconcile_mta_records(
+        mta_driver.MtaRecordsState(),
+        settings=_settings(admin="old@example.com"),
+        cert_pem_path=cert_path,
+        runner=FakeRunner(),
+        now=ticks[0],
+    )
+    mta_driver.write_state(first, keydir=tmp_path)
+    _write_cert(cert_path)
+
+    refusing = RefusingRunner(refuses=("TXT", "_dmarc.example.com"))
+    second = mta_driver.reconcile_mta_records(
+        mta_driver.read_state(keydir=tmp_path),
+        settings=_settings(admin="new@example.com"),
+        cert_pem_path=cert_path,
+        runner=refusing,
+        now=ticks[1],
+    )
+    mta_driver.write_state(second, keydir=tmp_path)
+
+    assert [name for _, name, _ in refusing.set_calls] == ["_smtp._tls.example.com", "_25._tcp.mail.example.com"]
+    assert second.last_published_dmarc == first.last_published_dmarc
+    assert "new@example.com" in second.last_published_tls_rpt
+    assert second.last_published_tlsa.startswith("3 1 1 ")
+    assert second.last_reconciled_iso == ticks[0].isoformat()
+    assert second.consecutive_failures == 1
+    assert any(r.levelname == "ERROR" and "provider says no" in r.getMessage() for r in caplog.records)
+
+    accepting = FakeRunner()
+    third = mta_driver.reconcile_mta_records(
+        mta_driver.read_state(keydir=tmp_path),
+        settings=_settings(admin="new@example.com"),
+        cert_pem_path=cert_path,
+        runner=accepting,
+        now=ticks[2],
+    )
+
+    assert accepting.delete_calls == [("TXT", "_dmarc.example.com", (first.last_published_dmarc, ))]
+    assert [name for _, name, _ in accepting.set_calls] == ["_dmarc.example.com"]
+    assert "new@example.com" in third.last_published_dmarc
+    assert third.last_reconciled_iso == ticks[2].isoformat()
+    assert third.consecutive_failures == 0
+
+
+@pytest.mark.parametrize(("type", "name"), [("MX", "example.com"), ("TLSA", "_25._tcp.mail.example.com")])
+def test_reconcile_publishes_beside_an_mx_or_tlsa_record_it_cannot_delete(tmp_path, type, name):
+    """Two of these are valid, and a TLSA record held back would break DANE after a renewal."""
+    now = dt.datetime(2026, 5, 2, tzinfo=dt.timezone.utc)
+    state = mta_driver.MtaRecordsState(last_published_mx="10 old.example.com", last_published_tlsa="3 1 1 " + "ab" * 32)
+    runner = RefusingRunner(refuses=(type, name))
+
+    new = mta_driver.reconcile_mta_records(
+        state,
+        settings=_settings(),
+        cert_pem_path=_write_cert(tmp_path / "fullchain.pem"),
+        runner=runner,
+        now=now,
+    )
+
+    assert (type, name) in [(t, n) for t, n, _ in runner.set_calls]
+    assert new.last_published_mx == "10 mail.example.com"
+    assert new.last_published_tlsa != state.last_published_tlsa
+    assert new.last_reconciled_iso == now.isoformat()
+    assert new.consecutive_failures == 0
 
 
 # State persistence ====================================================================================================

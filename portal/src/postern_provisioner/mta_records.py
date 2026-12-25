@@ -237,7 +237,8 @@ def reconcile_mta_records(
       1. Compute desired records from current settings + cert (if on disk).
       2. For each record, compare its on-the-wire content against state. If
          drift: delete the previously-published version (if state shows one),
-         then set the new one.
+         then set the new one. A TXT record whose old version cannot be deleted
+         is not set: the state keeps the old value and the tick counts as failed.
       3. Idempotent skip when no drift.
 
     TLSA is skipped on first run before any cert exists; once the cert is on
@@ -263,6 +264,7 @@ def reconcile_mta_records(
         settings.domain, admin_email=settings.admin_email, tlsa_cert_hex=tlsa_hex
     )
 
+    failure: subprocess.CalledProcessError | None = None
     try:
         for rec in desired:
             want_sig = _record_signature(rec)
@@ -276,14 +278,17 @@ def reconcile_mta_records(
                     runner.delete_record(old)
                     logger.info("mta-dns: deleted stale %s %s -> %s", rec.type, rec.name, have_sig)
                 except subprocess.CalledProcessError as e:
-                    # Stale-record delete failures are non-fatal here. The provider's
-                    # txt-set / etc. will overwrite, or the state-of-the-world is already
-                    # what we want. Log and continue.
                     stderr = (e.stderr or "").strip()
                     logger.warning(
-                        "mta-dns: failed to delete stale %s %s (continuing): %s%s", rec.type, rec.name, e,
+                        "mta-dns: failed to delete stale %s %s: %s%s", rec.type, rec.name, e,
                         f": {stderr}" if stderr else ""
                     )
+                    # txt-set appends, and a name with two SPF, DMARC, MTA-STS or TLS-RPT records counts as
+                    # having none: the new TXT waits until the old one is gone. Two MX or TLSA records are valid,
+                    # and a TLSA held back would break DANE after a renewal.
+                    if rec.type == "TXT":
+                        failure = e
+                        continue
             runner.set_record(rec)
             logger.info("mta-dns: published %s %s -> %s", rec.type, rec.name, want_sig)
             _set_last_published(new_state, settings.domain, rec.name, rec.type, want_sig)
@@ -293,14 +298,17 @@ def reconcile_mta_records(
         # include TLSA -- and the loop above never touches state.last_published_tlsa.
         # Leave it intact so we can detect the situation in `postern mta verify-dns`
         # rather than silently dropping it.
+    except subprocess.CalledProcessError as e:
+        failure = e
 
+    if failure is None:
         new_state.last_reconciled_iso = now.isoformat()
         new_state.consecutive_failures = 0
-    except subprocess.CalledProcessError as e:
+    else:
         new_state.consecutive_failures = state.consecutive_failures + 1
-        stderr = (e.stderr or "").strip()
+        stderr = (failure.stderr or "").strip()
         logger.error(
-            "mta-dns: reconcile step failed (%d consecutive): %s%s", new_state.consecutive_failures, e,
+            "mta-dns: reconcile step failed (%d consecutive): %s%s", new_state.consecutive_failures, failure,
             f": {stderr}" if stderr else ""
         )
 

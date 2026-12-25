@@ -134,7 +134,7 @@ _smtp._tls.<your-domain>.                       IN TXT    "v=TLSRPTv1; rua=mailt
 s1._domainkey.<your-domain>.                    IN TXT    "v=DKIM1; k=rsa; p=<base64-pubkey>"
 ```
 
-Exactly one SPF record may be at `mail.<your-domain>`. The mta greets other servers with that name, so with two records there, receivers can refuse login codes as well as forwarded mail. With `DNS_PROVIDER` set, Postern publishes its record beside one that is already there, so delete yours before the first start. If yours names other senders, keep it, make sure that it authorizes this server, and delete Postern's once it is published.
+Exactly one SPF record may be at `mail.<your-domain>`. The mta greets other servers with that name, so with two records there, receivers can refuse login codes as well as forwarded mail. With `DNS_PROVIDER` set, Postern publishes its record beside one that is already there, so delete yours before the first start. If yours names other senders, keep it, make sure that it authorizes this server, and delete Postern's once it is published. `postern doctor` compares the exact text, so it reports a record of your own as failing.
 
 ```{note}
 When `rua=`/`ruf=` point at a mailbox **outside** the policy's domain (i.e., your `MTA_ADMIN_EMAIL` is on a different domain), RFC 7489 §7.1 requires the receiving domain to publish an opt-in TXT record at `<your-domain>._report._dmarc.<receiver-domain>`. Most mainstream providers (Gmail, Outlook) work without it; if you don't see DMARC aggregate reports after a week, this is why.

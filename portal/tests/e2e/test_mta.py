@@ -10,6 +10,7 @@ tests in this file do not declare ``pytestmark``.
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import subprocess
@@ -19,6 +20,8 @@ from email import message_from_bytes
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from postern_provisioner import cert as provisioner_cert
 from postern_provisioner import lego_env
@@ -474,6 +477,32 @@ def test_a_forged_sender_at_the_domain_is_forwarded_without_it(mta_e2e_stack, ma
     assert _envelope(mailpit_mta_client, header_to) == FORWARDED
     raw = mailpit_mta_client.get_raw_source(mailpit_mta_client.latest_to(header_to, timeout=30)["ID"])
     assert message_from_bytes(raw)["DKIM-Signature"] is None, raw
+
+
+def test_a_forwarded_message_keeps_its_senders_dkim_signature_valid(mta_e2e_stack, mailpit_mta_client):
+    """The sender's own signature is all that DMARC can pass on once the envelope sender is replaced."""
+    import dkim  # ty: ignore[unresolved-import]
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+    )
+    public_der = key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    record = b"v=DKIM1; k=rsa; p=" + base64.b64encode(public_der)
+    header_to, message = _probe_message()
+    signature = dkim.sign(
+        message.encode(), b"probe", b"elsewhere.test", private_pem, include_headers=[b"From", b"To", b"Subject"]
+    )
+
+    reply = _from_another_server("probe@elsewhere.test", "postmaster@postern.test", signature.decode() + message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+    raw = mailpit_mta_client.get_raw_source(mailpit_mta_client.latest_to(header_to, timeout=30)["ID"])
+    assert message_from_bytes(raw)["From"] == "probe@elsewhere.test", raw
+    assert dkim.verify(raw, dnsfunc=lambda name, timeout=5: record), raw
 
 
 @pytest.mark.parametrize(

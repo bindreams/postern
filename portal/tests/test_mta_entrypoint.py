@@ -20,9 +20,12 @@ def entrypoint():
 
 
 def _entries(table: Path) -> dict[str, str]:
-    """The entries of a rendered postmap source file."""
+    """The entries of a rendered postmap source file, each of which must have its own key."""
     lines = table.read_text(encoding="utf-8").splitlines()
-    return dict(line.split() for line in lines if line.strip() and not line.startswith("#"))
+    entries = [line.split() for line in lines if line.strip() and not line.startswith("#")]
+    keys = [key for key, _ in entries]
+    assert len(keys) == len(set(keys)), entries
+    return dict(entries)
 
 
 def _render(entrypoint, directory: Path, *, bounce_local_part: str, admin_email: str) -> tuple[dict, dict]:
@@ -44,6 +47,15 @@ def test_the_role_addresses_are_admitted_and_forwarded_to_the_admin(entrypoint, 
     roles = ["postmaster@example.org", "abuse@example.org", "tls-rpt@example.org", "login@example.org"]
     assert admitted == dict.fromkeys(roles, "OK")
     # forwarded@mail.<domain> takes the bounce of a forward. The mta sends from it but admits nobody to it.
+    assert aliases == dict.fromkeys([*roles, "forwarded@mail.example.org"], "admin@example.net")
+
+
+@pytest.mark.parametrize("role", ["postmaster", "abuse", "tls-rpt"])
+def test_a_role_name_as_the_bounce_address_is_listed_once(entrypoint, tmp_path, role):
+    aliases, admitted = _render(entrypoint, tmp_path, bounce_local_part=role, admin_email="admin@example.net")
+
+    roles = ["postmaster@example.org", "abuse@example.org", "tls-rpt@example.org"]
+    assert admitted == dict.fromkeys(roles, "OK")
     assert aliases == dict.fromkeys([*roles, "forwarded@mail.example.org"], "admin@example.net")
 
 

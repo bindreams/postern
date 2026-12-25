@@ -475,11 +475,35 @@ def test_a_forged_sender_at_the_domain_is_forwarded_without_it(mta_e2e_stack, ma
         "nobody@postern.test",
         "SRS0=abcd=ef=elsewhere.test=author@postern.test",
         "someone@elsewhere.test",
+        "double-bounce@postern.test",
     ],
 )
 def test_another_server_is_refused_every_other_address(mta_e2e_stack, recipient):
     reply = _from_another_server("sender@elsewhere.test", recipient)
     assert reply.startswith("554 "), reply
+
+
+# Postfix exempts the last three from its check for unknown local users.
+@pytest.mark.parametrize("local_part", ["root", "postmaster", "mailer-daemon", "double-bounce"])
+@pytest.mark.parametrize("network", [None, "postern-e2e-mta-default"], ids=["loopback", "own-address"])
+def test_another_server_is_refused_at_the_mtas_address_literal(mta_e2e_stack, network, local_part):
+    ip = "127.0.0.1"
+    if network is not None:
+        ip = docker_inspect(get_container_id("mta"), f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}')
+
+    reply = _from_another_server("sender@elsewhere.test", f"{local_part}@[{ip}]")
+
+    assert reply.startswith("550 5.1.1 "), reply
+
+
+def test_the_mtas_own_bounce_of_a_forward_reaches_the_admin(mta_e2e_stack, mailpit_mta_client):
+    header_to, message = _probe_message()
+
+    reply = _rcpt_reply(E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "", "forwarded@mail.postern.test", message)
+
+    assert reply.startswith("250 "), reply
+    _, recipients = _envelope(mailpit_mta_client, header_to)
+    assert recipients == ["admin@elsewhere.test"]
 
 
 def test_submission_takes_an_unlisted_address_at_the_domain(mta_e2e_stack, mailpit_mta_client):

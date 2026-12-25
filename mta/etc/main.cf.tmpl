@@ -54,11 +54,13 @@ smtp_host_lookup = dns
 smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
 
 # Local-delivery scope -------------------------------------------------------------------------------------------------
-# Other servers may write to the role addresses only: check_recipient_access above admits what local_recipients lists,
-# and virtual forwards it to MTA_ADMIN_EMAIL. virtual_alias_domains = DOMAIN would instead take every address that
-# virtual can rewrite, and refuse submission to the other addresses at DOMAIN, which another MX may serve.
-# Nothing is delivered locally; local_recipient_maps covers the address literal, such as root@[<own address>].
-local_recipient_maps = lmdb:/etc/postfix/local_recipients
+# Not virtual_alias_domains = DOMAIN: it would also refuse submission to other addresses at DOMAIN, which another MX
+# may serve. Hence check_recipient_access above.
+# Only an address literal (root@[<own address>]) is local here. local_recipient_maps could not refuse them all: Postfix
+# exempts postmaster, mailer-daemon and double-bounce from it.
+local_transport = error:5.1.1 no local mailboxes
+# By default this is double-bounce@DOMAIN, which Postfix then accepts from anyone. Nothing here verifies addresses.
+address_verify_sender = <>
 virtual_alias_maps = lmdb:/etc/postfix/virtual
 mailbox_command =
 

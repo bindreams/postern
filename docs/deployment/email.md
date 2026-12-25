@@ -211,6 +211,9 @@ After bringing up the stack and publishing the DNS records:
 docker compose exec portal postern mta verify-dns
 docker compose exec portal postern mta dnssec-status
 
+# SPF of forwarded mail: exactly one record, "v=spf1 a -all"
+dig +short TXT mail.<your-domain>
+
 # External validation (sends a probe to a public auth-checker)
 docker compose exec mta sh -c 'echo -e "Subject: probe\n" | sendmail check-auth@verifier.port25.com'
 
@@ -234,11 +237,7 @@ After a few days of running you should see DMARC aggregate reports landing in yo
 
 **Provisioner warns about "possible leftover records" after upgrading Postern.** The pre-upgrade DNS state did not record which of `<your-domain>` / `*.<your-domain>` / `mail.<your-domain>` / `mta-sts.<your-domain>` an earlier configuration published, so the upgrade leaves the FQDNs named in the warning untouched. Check your zone: if A/AAAA records exist there and you did not create them yourself, delete them at your DNS provider. Records for currently-enabled subsystems are unaffected.
 
-**mta refuses to start with `SPF mail.<your-domain>: no SPF record`.** Publish `mail.<your-domain>. IN TXT "v=spf1 a -all"`. With `DNS_PROVIDER` set, the provisioner publishes it and the mta starts on a later restart. If `docker compose logs provisioner` shows `mta-dns: reconcile step failed`, fix the provider or its token, then run `docker compose up -d --force-recreate provisioner`, which reads `.env` again and tries at once.
-
-**mta refuses to start with `SPF mail.<your-domain>: 2 SPF records, keep one`.** Receivers treat two SPF records at one name as an error. Delete one at your DNS provider. The one you keep must authorize this server; copy into it any sender that only the other lists.
-
-**Forwarded DMARC reports go to spam at the receiver.** Check that the `mail.<your-domain>` TXT record is published, since forwarded mail passes SPF for that name. If your `MTA_ADMIN_EMAIL` provider is still flagging, set up the receiver-side opt-in TXT (RFC 7489 §7.1) — see the DNS records section above.
+**Forwarded mail, such as DMARC reports, goes to spam at the receiver.** Forwarded mail passes SPF for `mail.<your-domain>`, so `dig +short TXT mail.<your-domain>` must show exactly one SPF record, `"v=spf1 a -all"` or one of your own that authorizes this server. The mta starts without it. If there are two, delete one at your DNS provider. If there is none and `DNS_PROVIDER` is set, look for `mta-dns: reconcile step failed` in `docker compose logs provisioner`, fix the provider or its token, then run `docker compose up -d --force-recreate provisioner`, which reads `.env` again and tries at once. If your `MTA_ADMIN_EMAIL` provider is still flagging, set up the receiver-side opt-in TXT (RFC 7489 §7.1) — see the DNS records section above.
 
 **Local development.** Set `MTA_VERIFY_DNS=false` and use `mkcert` for `mail.<dev-domain>` and `mta-sts.<dev-domain>` certs. With auto-rotation off (`DNS_PROVIDER=none`), the provisioner generates the initial key and exits cleanly. Dev setup details live in the development docs.
 

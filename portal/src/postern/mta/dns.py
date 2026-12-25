@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import logging
-import re
 import socket
 import urllib.error
 import urllib.parse
@@ -107,7 +106,6 @@ def expected_records_structured(
     out: list[MtaRecord] = [
         MtaRecord(name=domain, type="MX", args=("10", f"mail.{domain}")),
         MtaRecord(name=domain, type="TXT", args=("v=spf1 mx -all", )),
-        MtaRecord(name=f"mail.{domain}", type="TXT", args=("v=spf1 a -all", )),
         MtaRecord(
             name=f"_dmarc.{domain}",
             type="TXT",
@@ -135,6 +133,8 @@ def expected_records_structured(
                 args=("3", "1", "1", tlsa_cert_hex.lower()),
             )
         )
+    # Last, because the publisher stops at a record it cannot set, and only forwarded mail needs this one.
+    out.append(MtaRecord(name=f"mail.{domain}", type="TXT", args=("v=spf1 a -all", )))
     return out
 
 
@@ -183,7 +183,7 @@ def expected_records(
         f'mail.{domain}.\tIN TXT\t"v=spf1 a -all"',
     ]
 
-    admin_for_dmarc = admin_email or f"postmaster@{domain}"
+    admin_for_dmarc = _encode_email(admin_email or f"postmaster@{domain}")
     records["DMARC"] = [
         f'_dmarc.{domain}.\tIN TXT\t'
         f'"v=DMARC1; p=reject; adkim=s; aspf=s; '
@@ -193,7 +193,7 @@ def expected_records(
     sts_id = mta_sts_id or "<unix-ts-or-version>"
     records["MTA-STS"] = [f'_mta-sts.{domain}.\tIN TXT\t"v=STSv1; id={sts_id}"']
 
-    admin_for_tlsrpt = admin_email or f"tls-rpt@{domain}"
+    admin_for_tlsrpt = _encode_email(admin_email or f"tls-rpt@{domain}")
     records["TLS-RPT"] = [f'_smtp._tls.{domain}.\tIN TXT\t"v=TLSRPTv1; rua=mailto:{admin_for_tlsrpt}"']
 
     dkim_lines = []
@@ -230,8 +230,6 @@ def verify(
         failures.extend(_check_ptr(r, resolved_ip, expected=f"mail.{domain}."))
     _check_a_and_get_ip(r, f"mta-sts.{domain}", failures, expected_ip=nginx_ip)
     failures.extend(_check_spf(r, domain))
-    # Receivers check forwarded mail and the mta's HELO name against this one.
-    failures.extend(_check_mail_host_spf(r, f"mail.{domain}"))
     failures.extend(_check_dmarc(r, domain))
     failures.extend(_check_mta_sts(r, domain))
     failures.extend(_check_tls_rpt(r, domain))
@@ -309,29 +307,6 @@ def _check_spf(resolver: dns.resolver.Resolver, domain: str) -> list[str]:
         return [f'SPF {domain}: {spf!r} lacks "-all" (got softfail or other)']
     if " mx" not in spf.lower() and " ip4:" not in spf.lower() and " ip6:" not in spf.lower():
         return [f'SPF {domain}: {spf!r} has no mx/ip4/ip6 mechanism']
-    return []
-
-
-def _check_mail_host_spf(resolver: dns.resolver.Resolver, mail_host: str) -> list[str]:
-    """``mail_host`` must publish one SPF record, which authorizes this server and hard-fails every other sender.
-
-    A bare ``mx`` does not authorize it: the mail host has no MX record. What a term's argument names is not
-    resolved, so a record that names other hosts than this server passes.
-    """
-    expected = '(expected "v=spf1 a -all")'
-    found = [t for t in _resolve_txt(resolver, mail_host) or [] if re.match(r"v=spf1( |$)", t, re.IGNORECASE)]
-    if not found:
-        return [f"SPF {mail_host}: no SPF record {expected}"]
-    if len(found) > 1:
-        # Receivers treat two as an error, even when one of them is right.
-        return [
-            f"SPF {mail_host}: {len(found)} SPF records, keep one: {', '.join(sorted(map(repr, found)))} {expected}"
-        ]
-    terms = [term.removeprefix("+") for term in found[0].lower().split()]
-    if "-all" not in terms:
-        return [f'SPF {mail_host}: {found[0]!r} lacks "-all" {expected}']
-    if not any(t == "a" or t.startswith(("a:", "a/", "mx:", "ip4:", "ip6:")) for t in terms):
-        return [f"SPF {mail_host}: {found[0]!r} has no term that authorizes this server {expected}"]
     return []
 
 

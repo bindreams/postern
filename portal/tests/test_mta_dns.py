@@ -100,6 +100,20 @@ class TestExpectedRecords:
         records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
         assert f'mail.{DOMAIN}.\tIN TXT\t"v=spf1 a -all"' in records["SPF"]
 
+    def test_report_addresses_are_shown_as_they_are_published(self):
+        # An operator tells an outdated record from the published one by comparing them with this.
+        admin = "ops+mail@example.net"
+        shown = mta_dns.expected_records(DOMAIN, {}, admin_email=admin)
+        published = mta_dns.expected_records_structured(DOMAIN, admin_email=admin)
+        for check, name in (("DMARC", f"_dmarc.{DOMAIN}"), ("TLS-RPT", f"_smtp._tls.{DOMAIN}")):
+            [record] = [r for r in published if r.name == name]
+            assert f'"{record.args[0]}"' in shown[check][0]
+
+    def test_the_mail_hosts_spf_is_published_last(self):
+        # A publisher tick ends at the first record it cannot set, and only forwarded mail needs this one.
+        records = mta_dns.expected_records_structured(DOMAIN, admin_email=ADMIN, tlsa_cert_hex="ab" * 32)
+        assert (records[-1].name, records[-1].type) == (f"mail.{DOMAIN}", "TXT")
+
     def test_dkim_emits_one_line_per_selector(self):
         records = mta_dns.expected_records(
             DOMAIN,
@@ -146,7 +160,6 @@ def _good_answers(*, ip="203.0.113.10", pubkey=PUBKEY):
         (f"mta-sts.{DOMAIN}", "A"): [_a_rec(ip)],
         (rev, "PTR"): [_ptr_rec(f"mail.{DOMAIN}.")],
         (DOMAIN, "TXT"): [_txt_rec("v=spf1 mx -all")],
-        (f"mail.{DOMAIN}", "TXT"): [_txt_rec("v=spf1 a -all")],
         (f"_dmarc.{DOMAIN}", "TXT"): [_txt_rec(f"v=DMARC1; p=reject; adkim=s; aspf=s; rua=mailto:{ADMIN}")],
         (f"_mta-sts.{DOMAIN}", "TXT"): [_txt_rec(f"v=STSv1; id={sts_id}")],
         (f"_smtp._tls.{DOMAIN}", "TXT"): [_txt_rec(f"v=TLSRPTv1; rua=mailto:{ADMIN}")],
@@ -208,61 +221,11 @@ class TestVerify:
         failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=resolver)
         assert any("SPF" in f for f in failures)
 
-    def test_mail_host_without_spf_reports_failure_with_the_value_to_publish(self):
-        ans = _good_answers()
-        del ans[(f"mail.{DOMAIN}", "TXT")]
+    def test_the_mta_starts_without_the_mail_hosts_spf(self):
+        # Only forwarded mail needs that record; login codes must not wait for it.
         with patch.object(mta_dns, "urllib"):
-            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
-        assert any(f"SPF mail.{DOMAIN}:" in f and '"v=spf1 a -all"' in f for f in failures), failures
-
-    @pytest.mark.parametrize(
-        ("record", "passes"),
-        [
-            ("v=spf1 a -all", True),
-            ("v=spf1 +a -all", True),
-            ("v=spf1 a:mail.example.net -all", True),
-            ("v=spf1 a/24 -all", True),
-            ("v=spf1 ip4:203.0.113.10 -all", True),
-            ("v=spf1 +ip6:2001:db8::1 -all", True),
-            ("v=spf1 mx:example.net -all", True),
-            ("V=SPF1 A -ALL", True),
-            # A bare `mx` names the name's own MX record, and the mail host has none.
-            ("v=spf1 mx -all", False),
-            ("v=spf1 mx/24 -all", False),
-            ("v=spf1 -all", False),
-            ("v=spf1 all -all", False),
-            ("v=spf1 ~a -all", False),
-            ("v=spf1 ?ip4:203.0.113.10 -all", False),
-            ("v=spf1 afoo -all", False),
-            ("v=spf1 a ~all", False),
-            ("v=spf1 a include:spf-all.example.net ~all", False),
-            ("v=spf1 a", False),
-            # RFC 7208 4.5: the version ends at a space, so receivers discard these.
-            ("v=spf1; a -all", False),
-            ("v=spf10 a -all", False),
-        ],
-    )
-    def test_mail_host_spf_must_authorize_the_server_and_refuse_all_others(self, record, passes):
-        ans = _good_answers()
-        ans[(f"mail.{DOMAIN}", "TXT")] = [_txt_rec(record)]
-        with patch.object(mta_dns, "urllib"):
-            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
-        assert (not any(f.startswith(f"SPF mail.{DOMAIN}:") for f in failures)) == passes, failures
-
-    def test_a_second_spf_record_at_the_mail_host_fails_and_both_are_listed(self):
-        ans = _good_answers()
-        ans[(f"mail.{DOMAIN}", "TXT")] = [_txt_rec("v=spf1 a -all"), _txt_rec("V=SPF1 ip4:203.0.113.9 -all")]
-        with patch.object(mta_dns, "urllib"):
-            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
-        [failure] = [f for f in failures if f.startswith(f"SPF mail.{DOMAIN}:")]
-        assert "'v=spf1 a -all'" in failure and "'V=SPF1 ip4:203.0.113.9 -all'" in failure and "keep one" in failure
-
-    def test_another_txt_record_at_the_mail_host_is_no_second_spf(self):
-        ans = _good_answers()
-        ans[(f"mail.{DOMAIN}", "TXT")].insert(0, _txt_rec("site-verification=v=spf1"))
-        with patch.object(mta_dns, "urllib"):
-            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(ans))
-        assert not any(f.startswith("SPF") for f in failures), failures
+            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(_good_answers()))
+        assert not any("SPF" in f for f in failures), failures
 
     def test_dkim_pubkey_mismatch_reports_failure(self):
         ans = _good_answers()

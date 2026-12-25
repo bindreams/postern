@@ -54,8 +54,11 @@ smtp_host_lookup = dns
 smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
 
 # Local-delivery scope -------------------------------------------------------------------------------------------------
-# Only the four named addresses are accepted at SMTP RCPT TO. They are virtual-aliased
-# to MTA_ADMIN_EMAIL by /etc/postfix/virtual; nothing is delivered locally.
+# At DOMAIN, any client may write to the addresses in /etc/postfix/virtual, which forwards them to MTA_ADMIN_EMAIL, and
+# to the SRS addresses of forwarded mail. Every other address there gets 550. The map alone does not make DOMAIN ours:
+# without virtual_alias_domains, reject_unauth_destination refuses every address there to a client outside mynetworks.
+# Nothing is delivered locally; local_recipient_maps covers the address literal, such as root@[<own address>].
+virtual_alias_domains = ${DOMAIN}
 local_recipient_maps = lmdb:/etc/postfix/local_recipients
 virtual_alias_maps = lmdb:/etc/postfix/virtual
 mailbox_command =

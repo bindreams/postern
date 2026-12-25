@@ -97,6 +97,8 @@ Postern is **outbound-only**. Inbound mail (postmaster, abuse, tls-rpt, bounces)
 
 Forwarded reports use SRS (Sender Rewriting Scheme) so they pass SPF on `<your-domain>` and don't get spam-flagged at the recipient.
 
+The built-in MTA has no mailboxes. At `<your-domain>` it takes mail for `postmaster`, `abuse`, `tls-rpt` and the local part of `SMTP_FROM`, so a login address there, other than these four, cannot receive codes.
+
 ## DNS records
 
 Run this from the host once the stack is up to get the canonical record set with your actual DKIM public key:

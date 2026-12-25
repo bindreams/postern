@@ -47,5 +47,17 @@ def test_the_role_addresses_are_admitted_and_forwarded_to_the_admin(entrypoint, 
     assert aliases == dict.fromkeys([*roles, "forwarded@mail.example.org"], "admin@example.net")
 
 
+@pytest.mark.parametrize("host", ["example.org", "mail.example.org", "Mail.Example.ORG"])
+def test_an_admin_address_at_the_mtas_own_names_is_refused(entrypoint, caplog, host):
+    with pytest.raises(SystemExit):
+        entrypoint._validate_admin_email(f"ops@{host}", "example.org")
+    assert "forwarding loop" in caplog.text
+
+
+@pytest.mark.parametrize("host", ["example.net", "notmail.example.org"])
+def test_an_admin_address_elsewhere_is_accepted(entrypoint, host):
+    entrypoint._validate_admin_email(f"ops@{host}", "example.org")
+
+
 def test_without_an_admin_address_no_address_is_admitted(entrypoint, tmp_path):
     assert _render(entrypoint, tmp_path, bounce_local_part="noreply", admin_email="") == ({}, {})

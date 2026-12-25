@@ -58,9 +58,9 @@ def _validate_admin_email(email: str, domain: str) -> None:
     if not addr or "@" not in addr:
         die(f"MTA_ADMIN_EMAIL={email!r} is not a valid email address")
     local, host = addr.rsplit("@", 1)
-    if host.lower() == domain.lower():
+    if host.lower() in (domain.lower(), f"mail.{domain}".lower()):
         die(
-            f"MTA_ADMIN_EMAIL ({email}) is on the same domain ({domain}) -- this would create "
+            f"MTA_ADMIN_EMAIL ({email}) is at {host}, whose mail comes to this mta -- this would create "
             f"a forwarding loop. Use an external mailbox you read."
         )
 

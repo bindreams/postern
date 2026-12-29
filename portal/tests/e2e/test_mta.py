@@ -10,14 +10,18 @@ tests in this file do not declare ``pytestmark``.
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import subprocess
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from email import message_from_bytes
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from postern_provisioner import cert as provisioner_cert
 from postern_provisioner import lego_env
@@ -25,6 +29,7 @@ from postern_provisioner import lego_env
 from ._helpers import E2E_MTA_IMAGE, E2E_PROVISIONER_IMAGE, run
 from ._mta_helpers import (
     assert_mta_submit_network_is_internal_and_disjoint,
+    compose_mta,
     docker_inspect,
     get_container_id,
     get_provisioner_state,
@@ -33,6 +38,7 @@ from ._mta_helpers import (
     negotiated_group,
     read_dkim_volume_file,
     s_client_starttls,
+    wait_for_healthy,
 )
 
 SELECTOR_RE = re.compile(r"^s[12]$")
@@ -163,54 +169,6 @@ def test_provisioner_exits_cleanly_when_dns_provider_none(mta_e2e_stack):
     assert exit_code == "0", f"expected provisioner exit 0, got {exit_code!r}"
 
 
-def test_postmaster_forwards_to_admin_email(mta_e2e_stack, mailpit_mta_client):
-    """sendmail postmaster@postern.test (from inside mta) -> mailpit receives a
-    message ultimately delivered to admin@elsewhere.test, exercising:
-      - virtual_alias_maps (postmaster -> admin)
-      - transport_maps (elsewhere.test -> [10.234.45.10]:1025)
-      - SRS envelope-sender rewriting (postsrsd via sender_canonical_maps)
-
-    The header `To:` is left as `postmaster@postern.test` (mailpit indexes by
-    that); the proof of forwarding is the postfix log line `to=<admin@...>,
-    orig_to=<postmaster@...>` plus the message reaching mailpit at all (Postfix
-    would otherwise reject postmaster@postern.test since it's not in
-    local_recipient_maps and not in mydestination).
-    """
-    import time as _time
-
-    payload = (
-        "From: probe@postern.test\r\n"
-        "To: postmaster@postern.test\r\n"
-        "Subject: e2e postmaster forwarding probe\r\n"
-        "\r\n"
-        "body\r\n"
-    )
-    # postfix's sendmail wrapper reads the message from stdin; -i ignores
-    # leading-dot lines (we don't have any but this matches sendmail conventions).
-    mta_exec("sendmail", "-i", "postmaster@postern.test", stdin=payload)
-
-    # Wait for the message to reach mailpit. We poll by header To: which mailpit
-    # parses out of the RFC 5322 source.
-    msg = mailpit_mta_client.latest_to("postmaster@postern.test", timeout=30)
-    assert msg["ID"], "mailpit message has no ID"
-
-    # Confirm Postfix actually rewrote the envelope recipient via virtual_alias.
-    # The rewrite happens before delivery, so the postfix log line for this
-    # transaction includes `to=<admin@elsewhere.test>, orig_to=<postmaster@...>`.
-    deadline = _time.monotonic() + 10
-    found = False
-    while _time.monotonic() < deadline:
-        logs = run(["docker", "logs", "--tail", "200", get_container_id("mta")]).stdout
-        if "to=<admin@elsewhere.test>" in logs and "orig_to=<postmaster@postern.test>" in logs:
-            found = True
-            break
-        _time.sleep(0.5)
-    assert found, (
-        "postfix did not log the virtual_alias rewrite "
-        "(expected `to=<admin@elsewhere.test>, orig_to=<postmaster@postern.test>` in mta logs)"
-    )
-
-
 def test_mta_listens_on_smtp_and_submission_ports(mta_e2e_stack):
     """mta's compose healthcheck probes both 25 and 587; if either listener is
     down, the container is unhealthy. Pinning the health status here surfaces
@@ -225,7 +183,7 @@ def test_mta_submit_network_is_internal(mta_e2e_stack):
     what this pins and why -- shared with test_mta_outbound.py's real-mode
     equivalent."""
     assert_mta_submit_network_is_internal_and_disjoint(
-        network_name="mta-submit-mta-e2e",
+        network_name=E2E_MTA_SUBMIT_NETWORK,
         container_id=get_container_id("mta"),
     )
 
@@ -391,6 +349,264 @@ def test_smtp_tls_cafile_set_for_mta_sts_secure_policy(mta_e2e_stack):
     )
 
 
+# Mail from other servers ==============================================================================================
+# Speaks SMTP to argv's host and port. Sends stdin as the message if the recipient gets 250; prints that reply, or the
+# greeting if it refuses the client.
+_SMTP_CLIENT = """
+import smtplib, ssl, sys
+host, port, sender, recipient = sys.argv[1:]
+try:
+    smtp = smtplib.SMTP(host, int(port), local_hostname="mail.elsewhere.test")
+except smtplib.SMTPConnectError as refused:
+    print(refused.smtp_code, refused.smtp_error.decode())
+    sys.exit()
+with smtp:
+    smtp.ehlo()
+    if port == "587":
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        smtp.starttls(context=context)
+        smtp.ehlo()
+    reply = smtp.mail(sender)
+    assert reply[0] == 250, reply
+    code, text = smtp.rcpt(recipient)
+    if code == 250:
+        reply = smtp.data(sys.stdin.read())
+        assert reply[0] == 250, reply
+    print(code, text.decode())
+"""
+
+
+def _rcpt_reply(network: str, host: str, port: int, sender: str, recipient: str, message: str = "") -> str:
+    """The mta's ``<code> <text>`` reply to RCPT TO, or its greeting if that refuses the client. The client is in its own
+    container on ``network``: inside the mta container it is in ``mynetworks`` and would skip the recipient checks."""
+    return run(
+        [
+            "docker", "run", "--rm", "--init", "-i", "--network", network, "--entrypoint", "python3", E2E_MTA_IMAGE,
+            "-c", _SMTP_CLIENT, host,
+            str(port), sender, recipient
+        ],
+        input=message,
+    ).stdout.strip()
+
+
+def _from_another_server(sender: str, recipient: str, message: str = "") -> str:
+    return _rcpt_reply(E2E_MTA_DEFAULT_NETWORK, "mta", 25, sender, recipient, message)
+
+
+def _probe_message() -> tuple[str, str]:
+    """A message and the unique ``To:`` header address that mailpit can find it by."""
+    header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
+    return header_to, f"From: probe@elsewhere.test\r\nTo: {header_to}\r\nSubject: probe\r\n\r\nbody\r\n"
+
+
+def _envelope(mailpit, header_to: str) -> tuple[str, list[str]]:
+    """The envelope sender and recipients of the message with this ``To:`` header, as mailpit received it."""
+    msg = mailpit.latest_to(header_to, timeout=30)
+    # mailpit lists the envelope recipients that no header names as Bcc.
+    return msg["ReturnPath"], [address["Address"] for address in msg["Bcc"]]
+
+
+# What leaves the mta for mail it took from another server: nothing at postern.test, so no SPF result aligns with it.
+FORWARDED = ("forwarded@mail.postern.test", ["admin@elsewhere.test"])
+
+
+# login is SMTP_FROM's local part. `<postmaster>` needs no domain (RFC 5321 4.1.1.3).
+@pytest.mark.parametrize(
+    "recipient",
+    ["postmaster@postern.test", "abuse@postern.test", "tls-rpt@postern.test", "login@postern.test", "postmaster"],
+)
+def test_another_server_can_write_to_a_role_address(mta_e2e_stack, mailpit_mta_client, recipient):
+    header_to, message = _probe_message()
+
+    reply = _from_another_server("sender@elsewhere.test", recipient, message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+
+
+def test_a_message_from_the_null_sender_is_forwarded(mta_e2e_stack, mailpit_mta_client):
+    header_to, message = _probe_message()
+
+    reply = _from_another_server("", "postmaster@postern.test", message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+
+
+def test_a_bounce_of_the_mtas_own_mail_is_forwarded(mta_e2e_stack, mailpit_mta_client):
+    """A delivery report that quotes a ``From:`` at the domain is still forwarded."""
+    header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
+    bounce = "\r\n".join([
+        "From: MAILER-DAEMON@mail.elsewhere.test",
+        f"To: {header_to}",
+        "Subject: Undelivered Mail Returned to Sender",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/report; report-type=delivery-status; boundary="report"',
+        "",
+        "--report",
+        "Content-Type: text/plain",
+        "",
+        "The message could not be delivered.",
+        "--report",
+        "Content-Type: message/rfc822",
+        "",
+        "From: login@postern.test",
+        "Subject: Your login code",
+        "",
+        "code",
+        "--report--",
+        "",
+    ])
+
+    reply = _from_another_server("", "login@postern.test", bounce)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+
+
+def test_a_forged_sender_at_the_domain_is_forwarded_without_it(mta_e2e_stack, mailpit_mta_client):
+    """DMARC passes on an aligned SPF or DKIM result; the forwarded forgery must offer a receiver neither."""
+    header_to = f"probe-{uuid.uuid4().hex}@elsewhere.test"
+    message = f"From: login@postern.test\r\nTo: {header_to}\r\nSubject: forged\r\n\r\nbody\r\n"
+
+    reply = _from_another_server("login@postern.test", "postmaster@postern.test", message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+    raw = mailpit_mta_client.get_raw_source(mailpit_mta_client.latest_to(header_to, timeout=30)["ID"])
+    assert message_from_bytes(raw)["DKIM-Signature"] is None, raw
+
+
+def test_a_forwarded_message_keeps_its_senders_dkim_signature_valid(mta_e2e_stack, mailpit_mta_client):
+    """The sender's own signature is all that DMARC can pass on once the envelope sender is replaced."""
+    import dkim  # ty: ignore[unresolved-import]
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+    )
+    public_der = key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    record = b"v=DKIM1; k=rsa; p=" + base64.b64encode(public_der)
+    header_to, message = _probe_message()
+    signature = dkim.sign(
+        message.encode(), b"probe", b"elsewhere.test", private_pem, include_headers=[b"From", b"To", b"Subject"]
+    )
+
+    reply = _from_another_server("probe@elsewhere.test", "postmaster@postern.test", signature.decode() + message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == FORWARDED
+    raw = mailpit_mta_client.get_raw_source(mailpit_mta_client.latest_to(header_to, timeout=30)["ID"])
+    assert message_from_bytes(raw)["From"] == "probe@elsewhere.test", raw
+    assert dkim.verify(raw, dnsfunc=lambda name, timeout=5: record), raw
+
+
+@pytest.mark.parametrize(
+    "recipient",
+    [
+        "forwarded@mail.postern.test",
+        "nobody@postern.test",
+        "noreply@postern.test",
+        "SRS0=abcd=ef=elsewhere.test=author@postern.test",
+        "someone@elsewhere.test",
+        "double-bounce@postern.test",
+    ],
+)
+def test_another_server_is_refused_every_other_address(mta_e2e_stack, recipient):
+    reply = _from_another_server("sender@elsewhere.test", recipient)
+    assert reply.startswith("554 "), reply
+
+
+# Postfix exempts the last three from its check for unknown local users.
+@pytest.mark.parametrize("local_part", ["root", "postmaster", "mailer-daemon", "double-bounce"])
+@pytest.mark.parametrize("network", [None, "postern-e2e-mta-default"], ids=["loopback", "own-address"])
+def test_another_server_is_refused_at_the_mtas_address_literal(mta_e2e_stack, network, local_part):
+    ip = "127.0.0.1"
+    if network is not None:
+        ip = docker_inspect(get_container_id("mta"), f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}')
+
+    reply = _from_another_server("sender@elsewhere.test", f"{local_part}@[{ip}]")
+
+    assert reply.startswith("550 5.1.1 "), reply
+
+
+def test_the_mtas_own_bounce_of_a_forward_reaches_the_admin(mta_e2e_stack, mailpit_mta_client):
+    header_to, message = _probe_message()
+
+    reply = _rcpt_reply(E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "", "forwarded@mail.postern.test", message)
+
+    assert reply.startswith("250 "), reply
+    _, recipients = _envelope(mailpit_mta_client, header_to)
+    assert recipients == ["admin@elsewhere.test"]
+
+
+def test_submission_takes_an_unlisted_address_at_the_domain(mta_e2e_stack, mailpit_mta_client):
+    """Another MX may serve the address, so a login code to it is sent, with its envelope as submitted."""
+    header_to, message = _probe_message()
+
+    reply = _rcpt_reply(E2E_MTA_SUBMIT_NETWORK, "mta-submit", 587, "login@postern.test", "nobody@postern.test", message)
+
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == ("login@postern.test", ["nobody@postern.test"])
+
+
+@pytest.fixture
+def mta_without_admin(mta_e2e_stack) -> Iterator[str]:
+    """The name of a second mta, started from the stack's service with an empty ``MTA_ADMIN_EMAIL``."""
+    name = "postern-e2e-mta-without-admin"
+    subprocess.run(["docker", "rm", "-fv", name], check=False, capture_output=True)
+    try:
+        # Its own queue: two Postfix instances cannot share one.
+        run(
+            compose_mta(
+                "run", "-d", "--no-deps", "--name", name, "-e", "MTA_ADMIN_EMAIL=", "-v", "/var/spool/postfix", "mta"
+            )
+        )
+        wait_for_healthy(name)
+        yield name
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], check=False, capture_output=True)
+
+
+def test_without_an_admin_address_only_submission_takes_mail(mta_without_admin, mailpit_mta_client):
+    # Postfix accepts a bare <postmaster> whatever the recipient checks say.
+    for recipient in ("postmaster", "postmaster@postern.test"):
+        reply = _rcpt_reply(E2E_MTA_DEFAULT_NETWORK, mta_without_admin, 25, "sender@elsewhere.test", recipient)
+        assert re.match(r"554 .*Client host rejected", reply), reply
+
+    header_to, message = _probe_message()
+    reply = _rcpt_reply(
+        E2E_MTA_SUBMIT_NETWORK, mta_without_admin, 587, "login@postern.test", "user@elsewhere.test", message
+    )
+    assert reply.startswith("250 "), reply
+    assert _envelope(mailpit_mta_client, header_to) == ("login@postern.test", ["user@elsewhere.test"])
+
+    log = _container_output(mta_without_admin)
+    assert "WARNING: no address takes mail from other servers: MTA_ADMIN_EMAIL is not set" in log, log
+
+
+def test_the_mta_refuses_an_admin_address_it_would_forward_to_itself():
+    """Also with ``MTA_VERIFY_DNS=false``."""
+    env = {
+        "DOMAIN": "postern.test",
+        "MTA_VERIFY_DNS": "false",
+        "MTA_SUBMIT_CIDR": "10.234.43.0/29",
+        "MTA_ADMIN_EMAIL": "ops@postern.test",
+    }
+    settings = [arg for name, value in env.items() for arg in ("-e", f"{name}={value}")]
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--init", "--network", "none", *settings, E2E_MTA_IMAGE],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "forwarding loop" in result.stderr, result.stderr
+
+
 # TLS key exchange =====================================================================================================
 HYBRID_GROUP = "X25519MLKEM768"
 HYBRID_GROUP_CODE = 4588  # IANA TLS group id, as `openssl -trace` prints it
@@ -403,8 +619,9 @@ STARTTLS_FRONT_SCRIPT = Path(__file__).with_name("_starttls_trace_front.py")
 # Outside the network's ip_range (see e2e-mta.compose.yaml), so Docker never assigns it.
 STARTTLS_FRONT_IP = "10.234.45.250"
 STARTTLS_FRONT_NAME = "postern-e2e-mta-starttls-front"
-# networks.default.name in e2e-mta.compose.yaml.
+# networks.default.name and networks.mta-submit.name in e2e-mta.compose.yaml.
 E2E_MTA_DEFAULT_NETWORK = "postern-e2e-mta-default"
+E2E_MTA_SUBMIT_NETWORK = "mta-submit-mta-e2e"
 
 
 @pytest.mark.parametrize("port", [25, 587])

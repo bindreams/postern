@@ -42,7 +42,8 @@ services:
       DNS_PROVIDER: "none"
       MTA_ADMIN_EMAIL: admin@elsewhere.test
       MTA_SUBMIT_CIDR: *mta_submit_cidr
-      SMTP_FROM: noreply@postern.test
+      # Not `noreply`, the local part the mta falls back to.
+      SMTP_FROM: login@postern.test
       # Two-space-separated postfix transport table. The trailing newline matters:
       # `postmap` builds the lmdb file from this. Both domains route to the
       # IPAM-pinned mailpit IP so Postfix never does a DNS lookup. See file header.
@@ -132,7 +133,7 @@ services:
       # (in mynetworks). See the `aliases` block on the mta service above.
       SMTP_HOST: mta-submit
       SMTP_PORT: "587"
-      SMTP_FROM: noreply@postern.test
+      SMTP_FROM: login@postern.test
       # Restated from e2e.compose.yaml's portal block: this guard checks this
       # file's own text and does not assume it is always layered onto the
       # base file. Redundant, not conflicting, when it is.

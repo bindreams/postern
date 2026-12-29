@@ -1,5 +1,7 @@
 """Tests for postern.mta.dns -- DNS record rendering + verification."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import dns.exception
@@ -81,7 +83,7 @@ class TestExpectedRecords:
 
     def test_mx_points_at_mail_subdomain(self):
         records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
-        assert f"10 mail.{DOMAIN}." in records["MX"][0]
+        assert records["MX"] == [f"{DOMAIN}.\tIN MX\t10 mail.{DOMAIN}."]
 
     def test_dmarc_uses_admin_email_with_strict_alignment(self):
         records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
@@ -95,6 +97,25 @@ class TestExpectedRecords:
     def test_dmarc_falls_back_to_postmaster_when_admin_email_blank(self):
         records = mta_dns.expected_records(DOMAIN, {}, admin_email="")
         assert f"postmaster@{DOMAIN}" in records["DMARC"][0]
+
+    def test_mail_host_publishes_the_spf_record_of_forwarded_mail(self):
+        records = mta_dns.expected_records(DOMAIN, {}, admin_email=ADMIN)
+        assert f'mail.{DOMAIN}.\tIN TXT\t"v=spf1 a -all"' in records["SPF"]
+
+    def test_every_published_txt_record_is_shown_as_it_is_published(self):
+        # Operators compare show-dns with their zone to find outdated records.
+        admin = "ops+mail@example.net"
+        records = mta_dns.expected_records(DOMAIN, {}, admin_email=admin)
+        shown = [line for lines in records.values() for line in lines]
+        published = [r for r in mta_dns.expected_records_structured(DOMAIN, admin_email=admin) if r.type == "TXT"]
+        assert published
+        for record in published:
+            assert f'{record.name}.\tIN TXT\t"{record.args[0]}"' in shown
+
+    def test_the_mail_hosts_spf_is_published_last(self):
+        # So a record the provider rejects cannot be held back by this one.
+        records = mta_dns.expected_records_structured(DOMAIN, admin_email=ADMIN, tlsa_cert_hex="ab" * 32)
+        assert (records[-1].name, records[-1].type) == (f"mail.{DOMAIN}", "TXT")
 
     def test_dkim_emits_one_line_per_selector(self):
         records = mta_dns.expected_records(
@@ -149,15 +170,22 @@ def _good_answers(*, ip="203.0.113.10", pubkey=PUBKEY):
     }
 
 
+@contextmanager
+def _policy_served() -> Iterator[None]:
+    """The MTA-STS policy file is fetched with the right content."""
+    with patch.object(mta_dns, "urllib") as mock_urllib:
+        mock_urllib.request.urlopen.return_value.__enter__.return_value.read.return_value = (
+            f"version: STSv1\nmode: enforce\nmx: mail.{DOMAIN}\nmax_age: 604800".encode()
+        )
+        mock_urllib.error = type("E", (), {"URLError": Exception, "HTTPError": Exception})
+        yield
+
+
 class TestVerify:
 
     def test_pass_when_all_records_correct(self):
         resolver = _fake_resolver(_good_answers())
-        with patch.object(mta_dns, "urllib") as mock_urllib:
-            mock_urllib.request.urlopen.return_value.__enter__.return_value.read.return_value = (
-                f"version: STSv1\nmode: enforce\nmx: mail.{DOMAIN}\nmax_age: 604800".encode()
-            )
-            mock_urllib.error = type("E", (), {"URLError": Exception, "HTTPError": Exception})
+        with _policy_served():
             failures = mta_dns.verify(
                 DOMAIN,
                 {"postern-2026-04": PUBKEY},
@@ -202,6 +230,12 @@ class TestVerify:
         resolver = _fake_resolver(ans)
         failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=resolver)
         assert any("SPF" in f for f in failures)
+
+    def test_the_mta_starts_without_the_mail_hosts_spf(self):
+        # Only forwarded mail needs that record; login codes must not wait for it.
+        with _policy_served():
+            failures = mta_dns.verify(DOMAIN, {}, admin_email=ADMIN, resolver=_fake_resolver(_good_answers()))
+        assert failures == []
 
     def test_dkim_pubkey_mismatch_reports_failure(self):
         ans = _good_answers()

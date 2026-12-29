@@ -36,7 +36,7 @@ portal/                         # FastAPI management service (Python)
     Dockerfile
     src/postern/                # app.py, auth.py, db.py, reconciler.py, cli.py, mta/...
     tests/
-mta/                            # Built-in MTA (Postfix + opendkim + Unbound + postsrsd + mta-sts-resolver)
+mta/                            # Built-in MTA (Postfix + opendkim + Unbound + mta-sts-resolver)
 provisioner/                    # DKIM rotation + ACME DNS-01 cert renewal
 shadowsocks/                    # Per-connection tunnel image (Go + Rust multi-stage)
 docs/                           # This documentation

@@ -17,7 +17,7 @@ TLS mode is derived from the port: `465` → implicit TLS, `587` → STARTTLS, a
 
 The MTA is split across two containers, deliberately:
 
-- **`mta`** — Postfix on public port 25 (in/out), submission on an internal-only port reached by the portal. Runs opendkim (signs outbound with DKIM — a cryptographic signature receivers verify against a public key in your DNS), Unbound (validates DNSSEC — cryptographic signing of DNS zones — which DANE outbound TLS requires), postsrsd (SRS rewriting for forwarded reports), and postfix-mta-sts-resolver (honors recipient MTA-STS policies). Holds the DKIM signing key.
+- **`mta`** — Postfix on public port 25 (in/out), submission on an internal-only port reached by the portal. Runs opendkim (signs outbound with DKIM — a cryptographic signature receivers verify against a public key in your DNS), Unbound (validates DNSSEC — cryptographic signing of DNS zones — which DANE outbound TLS requires), and postfix-mta-sts-resolver (honors recipient MTA-STS policies). Holds the DKIM signing key.
 - **`provisioner`** — generates DKIM keys, advances the rotation state machine, and talks to your DNS provider's API to publish/retire TXT records. Holds the DNS provider API token. Has zero inbound listeners.
 
 The split is the threat-model story: a Postfix RCE on public port 25 cannot escalate to DNS-record hijack, because the credentials live in a different container.
@@ -93,9 +93,22 @@ dig +dnssec DS <your-domain>
 
 ### An external mailbox for technical reports
 
-Postern is **outbound-only**. Inbound mail (postmaster, abuse, tls-rpt, bounces) is virtual-aliased to whatever you set as `MTA_ADMIN_EMAIL=`. Use a real mailbox you read — Proton, Fastmail, Gmail, etc. The mta refuses to start when `MTA_VERIFY_DNS=true` and this is missing.
+The built-in MTA has no mailboxes. It takes mail from other servers for `postmaster`, `abuse`, `tls-rpt` and the local part of `SMTP_FROM` at `<your-domain>`, forwards it to `MTA_ADMIN_EMAIL=`, and refuses every other address. Set it to a real mailbox you read — Proton, Fastmail, Gmail, etc. The mta refuses to start when this is an address at `<your-domain>` or `mail.<your-domain>`, whose mail comes back to the mta, and when it is missing with `MTA_VERIFY_DNS=true`. When it is missing with `MTA_VERIFY_DNS=false`, port 25 refuses every other server, and login codes are still sent.
 
-Forwarded reports use SRS (Sender Rewriting Scheme) so they pass SPF on `<your-domain>` and don't get spam-flagged at the recipient.
+Forwarded mail leaves with the envelope sender `forwarded@mail.<your-domain>`, so SPF passes for `mail.<your-domain>`. Under the published `aspf=s` that does not align with `<your-domain>`: a message that forges a `From:` at exactly `<your-domain>` fails DMARC at your mailbox provider.
+
+This rests on exactly one DMARC record at `_dmarc.<your-domain>`. Receivers treat two as none, and the forged message is then not refused. Check with `dig TXT _dmarc.<your-domain>` after the first deployment and after changing `MTA_ADMIN_EMAIL`, which rewrites the record. If there are two, delete the one that `docker compose exec portal postern mta show-dns` does not print.
+
+A forged `From:` at any other name under the same registered domain passes DMARC if the DMARC record that applies to that name has relaxed SPF alignment, which is the default. For `postern.example.com` these are its parent `example.com`, siblings such as `news.example.com`, and names below it. To stop it, add `aspf=s` to that record. The setting applies to all mail the record covers, so mail that passes only by an envelope sender at another subdomain (a newsletter service, for example) needs an aligned DKIM signature first.
+
+Forwarding has these limits:
+
+- After forwarding, mail from a domain unrelated to yours passes DMARC only through its sender's own DKIM signature. Your provider can refuse or spam-file a message without one when the sender's domain publishes a DMARC policy.
+- A forged `From:` at `mail.<your-domain>` passes DMARC, because SPF passes for exactly that name. Postern sends nothing from there, so such a message is always forged.
+- The sender is not told when your provider refuses a forwarded message, because the mta had already accepted it. The refusal is in `docker compose logs mta`.
+- Nothing is filtered: spam to these addresses reaches your provider from your server's address.
+- A provider that tests a sender by calling back refuses forwarded mail, because the mta takes no mail from other servers for `forwarded@mail.<your-domain>`. With such a provider, set `MTA_ADMIN_EMAIL` to a mailbox at another one.
+- A bounce your provider sends after accepting a forwarded message is refused. The mta logs it as `NOQUEUE: reject: … <forwarded@mail.<your-domain>>: Relay access denied; from=<>`. If you see this, set `MTA_ADMIN_EMAIL` to a mailbox at another provider.
 
 ## DNS records
 
@@ -114,11 +127,14 @@ mta-sts.<your-domain>.                          IN A      <your-nginx-ip>
 <reverse>.in-addr.arpa.                         IN PTR    mail.<your-domain>.
 
 <your-domain>.                                  IN TXT    "v=spf1 mx -all"
+mail.<your-domain>.                             IN TXT    "v=spf1 a -all"
 _dmarc.<your-domain>.                           IN TXT    "v=DMARC1; p=reject; adkim=s; aspf=s; rua=mailto:<MTA_ADMIN_EMAIL>; ruf=mailto:<MTA_ADMIN_EMAIL>"
-_mta-sts.<your-domain>.                         IN TXT    "v=STSv1; id=<unix-ts>"
+_mta-sts.<your-domain>.                         IN TXT    "v=STSv1; id=<policy-hash>"
 _smtp._tls.<your-domain>.                       IN TXT    "v=TLSRPTv1; rua=mailto:<MTA_ADMIN_EMAIL>"
 s1._domainkey.<your-domain>.                    IN TXT    "v=DKIM1; k=rsa; p=<base64-pubkey>"
 ```
+
+Exactly one SPF record may be at `mail.<your-domain>`. The mta greets other servers with that name, so with two records there, receivers can refuse login codes as well as forwarded mail. With `DNS_PROVIDER` set, Postern publishes its record beside one that is already there, so delete yours before the first start. If yours names other senders, keep it, make sure that it authorizes this server, and delete Postern's once it is published. `postern doctor` compares the exact text, so it reports a record of your own as failing.
 
 ```{note}
 When `rua=`/`ruf=` point at a mailbox **outside** the policy's domain (i.e., your `MTA_ADMIN_EMAIL` is on a different domain), RFC 7489 §7.1 requires the receiving domain to publish an opt-in TXT record at `<your-domain>._report._dmarc.<receiver-domain>`. Most mainstream providers (Gmail, Outlook) work without it; if you don't see DMARC aggregate reports after a week, this is why.
@@ -197,6 +213,9 @@ After bringing up the stack and publishing the DNS records:
 docker compose exec portal postern mta verify-dns
 docker compose exec portal postern mta dnssec-status
 
+# SPF of forwarded mail: exactly one record, "v=spf1 a -all"
+dig +short TXT mail.<your-domain>
+
 # External validation (sends a probe to a public auth-checker)
 docker compose exec mta sh -c 'echo -e "Subject: probe\n" | sendmail check-auth@verifier.port25.com'
 
@@ -220,7 +239,21 @@ After a few days of running you should see DMARC aggregate reports landing in yo
 
 **Provisioner warns about "possible leftover records" after upgrading Postern.** The pre-upgrade DNS state did not record which of `<your-domain>` / `*.<your-domain>` / `mail.<your-domain>` / `mta-sts.<your-domain>` an earlier configuration published, so the upgrade leaves the FQDNs named in the warning untouched. Check your zone: if A/AAAA records exist there and you did not create them yourself, delete them at your DNS provider. Records for currently-enabled subsystems are unaffected.
 
-**Forwarded DMARC reports go to spam at the receiver.** SRS rewriting should handle SPF alignment for forwarded mail. If your `MTA_ADMIN_EMAIL` provider is still flagging, set up the receiver-side opt-in TXT (RFC 7489 §7.1) — see the DNS records section above.
+**Forwarded mail, such as DMARC reports, goes to spam at the receiver.** `dig +short TXT mail.<your-domain>` must show exactly one SPF record: `"v=spf1 a -all"`, or one of your own that authorizes this server. The mta does not check it.
+
+- **Two records, or one that does not authorize this server.** Delete the wrong one at your DNS provider. Until then receivers can also refuse login codes, because the mta greets other servers as `mail.<your-domain>`.
+
+- **No record, with `DNS_PROVIDER` set.** Look for `mta-dns: reconcile step failed` in `docker compose logs provisioner` and fix the provider or its token. Then recreate the provisioner, which reads `.env` again and tries at once:
+
+  ```bash
+  docker compose up -d --force-recreate provisioner
+  ```
+
+  The provisioner publishes this record last and stops at the first one that fails. If your provider cannot store one of the others, such as TLSA, publish this one by hand.
+
+- **No record, with `DNS_PROVIDER=none`.** Publish it by hand.
+
+- **The record is correct.** Set up the opt-in TXT record of RFC 7489 §7.1 at the receiving domain, described under [DNS records](#dns-records).
 
 **Local development.** Set `MTA_VERIFY_DNS=false` and use `mkcert` for `mail.<dev-domain>` and `mta-sts.<dev-domain>` certs. With auto-rotation off (`DNS_PROVIDER=none`), the provisioner generates the initial key and exits cleanly. Dev setup details live in the development docs.
 
